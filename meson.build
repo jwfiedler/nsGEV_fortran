@@ -26,7 +26,17 @@ f2py_gen = custom_target('_sceua_f2py',
 
 # Install pure Python source files alongside the extension
 py.install_sources(
-  ['nsgevf/__init__.py', 'nsgevf/core.py'],
+  [
+    'nsgevf/__init__.py',
+    'nsgevf/core.py',
+    'nsgevf/stats.py',
+    'nsgevf/io.py',
+    'nsgevf/correlation.py',
+    'nsgevf/optimization.py',
+    'nsgevf/models.py',
+    'nsgevf/plotting.py',
+    'nsgevf/runGEVsceua.py',
+  ],
   subdir: 'nsgevf',
 )
 

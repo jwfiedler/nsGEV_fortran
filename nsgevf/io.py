@@ -1,0 +1,601 @@
+"""
+io.py — Station data I/O, MHHW fetching, monthly-maxima extraction,
+        and directory helpers.
+"""
+
+import os
+import glob
+import json
+import re
+import warnings
+import numpy as np
+import pandas as pd
+import xarray as xr
+import requests
+from pathlib import Path
+from datetime import datetime
+
+
+# ---------------------------------------------------------------------------
+# Warning formatting
+# ---------------------------------------------------------------------------
+
+def simple_warning_format(message, category, filename, lineno, file=None, line=None):
+    return f"{category.__name__}: {message}\n"
+
+warnings.formatwarning = simple_warning_format
+
+
+# ---------------------------------------------------------------------------
+# NetCDF helpers
+# ---------------------------------------------------------------------------
+
+def extract_scalar_value(ds, var_names, default_value, var_type=float):
+    """Extract a scalar value from a NetCDF dataset, trying multiple variable names."""
+    if not isinstance(var_names, list):
+        var_names = [var_names]
+    for var_name in var_names:
+        try:
+            if var_name in ds.variables:
+                val = ds[var_name].values
+                return var_type(val.flat[0] if hasattr(val, 'flat') else val)
+            elif var_name in ds.attrs:
+                return var_type(ds.attrs[var_name])
+        except (ValueError, IndexError, TypeError):
+            continue
+    return default_value
+
+
+def extract_station_name_from_dataset(ds, data_path=None):
+    """
+    Extract a station name from an xarray Dataset.
+
+    Priority:
+      1) dataset attributes: station_name, name, station
+      2) dataset variables:  station_name, name, station (first element)
+      3) fallback from filename (e.g. h554...) using a lookup table
+      4) "Unknown Station"
+    """
+    namekeys = ("station_name", "name", "station")
+
+    def _coerce_to_str(val) -> str:
+        if val is None:
+            return ""
+        if hasattr(val, "values"):
+            val = val.values
+        if isinstance(val, np.ndarray):
+            if val.size == 0:
+                return ""
+            val = val.flat[0]
+        if hasattr(val, "item") and not isinstance(val, (str, bytes)):
+            try:
+                val = val.item()
+            except Exception:
+                pass
+        if isinstance(val, (bytes, np.bytes_)):
+            try:
+                val = val.decode("utf-8", errors="replace")
+            except Exception:
+                val = str(val)
+        else:
+            val = str(val)
+        return val.strip()
+
+    for key in namekeys:
+        if key in ds.attrs:
+            name = _coerce_to_str(ds.attrs.get(key))
+            if name:
+                return name
+
+    for key in namekeys:
+        if key in ds.variables:
+            try:
+                name = _coerce_to_str(ds[key])
+            except Exception:
+                name = ""
+            if name:
+                return name
+
+    if data_path is not None:
+        filename = getattr(data_path, "name", str(data_path))
+        m = re.search(r"h(\d+)", filename)
+        if m:
+            station_id = int(m.group(1))
+            known = {554: "La Jolla, CA", 57: "Honolulu, HI",
+                     58: "Hilo, HI", 83: "Nawiliwili, HI"}
+            return known.get(station_id, f"Station_{station_id}")
+
+    return "Unknown Station"
+
+
+def extract_station_name(rsl_hourly, ridIndex):
+    """Safely extract a station name from a potentially multi-dimensional dataset."""
+    try:
+        if isinstance(ridIndex, (list, np.ndarray)):
+            ridIndex = ridIndex[0]
+        ridIndex = int(ridIndex)
+
+        station_name_val = rsl_hourly.station_name[ridIndex]
+
+        if hasattr(station_name_val, 'values'):
+            station_name_val = station_name_val.values
+        if hasattr(station_name_val, 'shape') and station_name_val.shape:
+            station_name_val = station_name_val.item() if station_name_val.size == 1 else station_name_val.flat[0]
+        if isinstance(station_name_val, bytes):
+            station_name = station_name_val.decode('utf-8')
+        elif hasattr(station_name_val, 'decode'):
+            station_name = station_name_val.decode('utf-8')
+        else:
+            station_name = str(station_name_val)
+
+        return station_name.strip()
+    except Exception as e:
+        print(f"Warning: Could not extract station name for index {ridIndex}: {e}")
+        return "No Clue"
+
+
+def find_sea_level_variable(ds):
+    """Find the sea-level data variable in a dataset."""
+    for var_name in ['sea_level', 'sl', 'height', 'rsl', 'ssh', 'observed']:
+        if var_name in ds.variables:
+            return ds[var_name]
+    time_vars = [var for var in ds.data_vars if 'time' in ds[var].dims]
+    if time_vars:
+        print(f"   Using variable '{time_vars[0]}' as sea level data")
+        return ds[time_vars[0]]
+    raise ValueError("Could not find sea level data variable in the NetCDF file")
+
+
+def detect_single_station_file(ds):
+    """Return True if the dataset contains a single station."""
+    if 'record_id' in ds.dims and len(ds.record_id) > 1:
+        return False
+    if 'station' in ds.dims and len(ds.station) > 1:
+        return False
+    if 'time' in ds.dims and ('record_id' not in ds.dims or len(ds.record_id) == 1):
+        return True
+    if hasattr(ds, 'sea_level'):
+        return len(ds.sea_level.dims) == 1
+    return True
+
+
+# ---------------------------------------------------------------------------
+# MHHW / datum fetching
+# ---------------------------------------------------------------------------
+
+def extract_datum_value(data, datum_name):
+    for datum in data.get('datums', []):
+        if datum.get('name') == datum_name:
+            return datum.get('value')
+    return None
+
+
+def get_MHHW_NOAA(station_id, datum_name='MHHW'):
+    """Fetch MHHW datum from the NOAA Tides & Currents API (returns metres)."""
+    url = f"https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations/{station_id}/datums.json"
+    response = requests.get(url + '?units=metric')
+    datums = json.loads(response.text)
+    for datum in datums.get('datums', []):
+        if datum.get('name') == datum_name:
+            return datum.get('value')
+
+
+def get_MHHW_uhslc_datums(id, datumname, table=None):
+    """Fetch datum from the UHSLC database."""
+    url = (f"https://uhslc.soest.hawaii.edu/stations/TIDES_DATUMS/fd/LST/"
+           f"fd{int(id):03}/datumTable_{int(id):03}_mm_GMT.csv")
+    print(f"   Attempting to fetch MHHW from UHSLC URL: {url}")
+    try:
+        datumtable = pd.read_csv(url)
+        datum = float(datumtable[datumtable['Name'] == datumname]['Value'].values[0])
+        print(f"   Successfully retrieved {datumname} = {datum} mm from UHSLC database")
+        return (datum, datumtable) if table else datum
+    except Exception as e:
+        print(f"   ERROR: Failed to retrieve {datumname} from UHSLC database: {e}")
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Monthly/yearly-maxima extraction
+# ---------------------------------------------------------------------------
+
+def _detect_station_dim(rsl_hourly):
+    """Return the station dimension name ('record_id', 'station_id', …) or None."""
+    for name in ('record_id', 'station_id', 'station'):
+        if name in rsl_hourly.dims:
+            return name
+    return None
+
+
+def _select_station(rsl_hourly, recordID, station_dim):
+    """Return rsl_hourly subset to a single station using isel."""
+    ids = rsl_hourly[station_dim].values
+    # Match by value, trying both typed and string comparison
+    mask = ids == recordID
+    if not mask.any():
+        mask = ids.astype(str) == str(recordID)
+    if not mask.any():
+        raise ValueError(
+            f"Record ID {recordID!r} not found in {station_dim}. "
+            f"Available: {list(ids)}"
+        )
+    idx = int(np.where(mask)[0][0])
+    return rsl_hourly.isel({station_dim: idx})
+
+
+def _get_station_sea_level(recordID, rsl_hourly):
+    """
+    Extract the raw sea-level DataArray plus station metadata from a dataset.
+
+    Handles both single-station and multi-station files, and both
+    'record_id' (UHSLC) and 'station_id' (NOAA) dimension names.
+
+    Returns
+    -------
+    sea_level_series : xarray.DataArray
+    STNDtoMHHW : float  (metres)
+    station_name : str
+    """
+    station_dim = _detect_station_dim(rsl_hourly)
+    is_single_station = station_dim is None or len(rsl_hourly[station_dim]) == 1
+
+    if is_single_station:
+        # ---- Single-station file ----
+        if 'id' in rsl_hourly.attrs:
+            actual_record_id = int(rsl_hourly.attrs['id'])
+            if str(recordID) != str(actual_record_id):
+                print(f"   WARNING: Requested record_id {recordID}, "
+                      f"but file contains {actual_record_id}. Using file's record_id.")
+                recordID = actual_record_id
+
+        station_name = extract_station_name_from_dataset(rsl_hourly)
+
+        try:
+            if 'MHHW' in rsl_hourly.variables or 'MHHW' in rsl_hourly.attrs:
+                raw_mhhw = extract_scalar_value(rsl_hourly, 'MHHW', 0.0)
+                if raw_mhhw > 50:
+                    STNDtoMHHW = raw_mhhw * 0.001
+                    print(f"   MHHW from NetCDF: {raw_mhhw} mm -> {STNDtoMHHW:.4f} m")
+                else:
+                    STNDtoMHHW = raw_mhhw
+                    print(f"   MHHW from NetCDF: {raw_mhhw} m (already in metres)")
+            else:
+                STNDtoMHHW = get_MHHW_NOAA(recordID, datum_name='MHHW')
+                print(f"   MHHW from NOAA datums for STATION_ID {recordID}: {STNDtoMHHW:.4f} m")
+        except Exception as e:
+            STNDtoMHHW = 0.0
+            print(f"   WARNING: MHHW data not available ({type(e).__name__}: {e})")
+            print(f"   Working relative to station datum (STNDtoMHHW = 0.0)")
+
+        sea_level_var = find_sea_level_variable(rsl_hourly)
+        if station_dim and station_dim in sea_level_var.dims:
+            sea_level_series = sea_level_var.isel({station_dim: 0})
+        elif len(sea_level_var.dims) > 1:
+            sea_level_series = sea_level_var.squeeze()
+        else:
+            sea_level_series = sea_level_var
+
+    else:
+        # ---- Multi-station file ----
+        ds = _select_station(rsl_hourly, recordID, station_dim)
+
+        sn_val = ds['station_name'].values
+        station_name = sn_val.item() if hasattr(sn_val, 'item') else str(sn_val)
+        if isinstance(station_name, bytes):
+            station_name = station_name.decode('utf-8')
+        if not station_name or station_name == '':
+            station_name = f"Station {recordID}"
+
+        try:
+            raw_mhhw = ds['MHHW'].values.item()
+            if raw_mhhw > 50:
+                STNDtoMHHW = 0.001 * raw_mhhw
+                print(f"   MHHW from multi-station NetCDF: {raw_mhhw} mm -> {STNDtoMHHW:.4f} m")
+            else:
+                STNDtoMHHW = float(raw_mhhw)
+                print(f"   MHHW from multi-station NetCDF: {STNDtoMHHW:.4f} m")
+        except Exception as e:
+            STNDtoMHHW = 0.0
+            print(f"   WARNING: MHHW data not available ({type(e).__name__}: {e})")
+
+        try:
+            raw_mhhw = ds['MHHW'].values.item()
+            sea_level_series = (0.001 * ds['sea_level'] if raw_mhhw > 50
+                                else ds['sea_level'])
+        except (KeyError, Exception):
+            sea_level_series = 0.001 * ds['sea_level']
+
+    return sea_level_series, STNDtoMHHW, station_name
+
+
+def get_monthly_max_time_series(recordID, rsl_hourly):
+    """
+    Extract monthly-maxima time series and datum offset for a given station.
+
+    Returns
+    -------
+    df : DataFrame with columns t, monthly_max, t_monthly_max
+    STNDtoMHHW : float  (metres)
+    station_name : str
+    year0 : int
+    """
+    station_dim = _detect_station_dim(rsl_hourly)
+    is_single_station = station_dim is None or len(rsl_hourly[station_dim]) == 1
+
+    if is_single_station:
+        # ---- Single-station file ----
+        if 'id' in rsl_hourly.attrs:
+            actual_record_id = int(rsl_hourly.attrs['id'])
+            if str(recordID) != str(actual_record_id):
+                print(f"   WARNING: Requested record_id {recordID}, "
+                      f"but file contains {actual_record_id}. Using file's record_id.")
+                recordID = actual_record_id
+
+        station_name = extract_station_name_from_dataset(rsl_hourly)
+
+        try:
+            if 'MHHW' in rsl_hourly.variables or 'MHHW' in rsl_hourly.attrs:
+                raw_mhhw = extract_scalar_value(rsl_hourly, 'MHHW', 0.0)
+                if raw_mhhw > 50:
+                    STNDtoMHHW = raw_mhhw * 0.001
+                    print(f"   MHHW from NetCDF: {raw_mhhw} mm -> {STNDtoMHHW:.4f} m")
+                else:
+                    STNDtoMHHW = raw_mhhw
+                    print(f"   MHHW from NetCDF: {raw_mhhw} m (already in metres)")
+            else:
+                STNDtoMHHW = get_MHHW_NOAA(recordID, datum_name='MHHW')
+                print(f"   MHHW from NOAA datums for STATION_ID {recordID}: {STNDtoMHHW:.4f} m")
+        except Exception as e:
+            STNDtoMHHW = 0.0
+            print(f"   WARNING: MHHW data not available ({type(e).__name__}: {e})")
+            print(f"   Working relative to station datum (STNDtoMHHW = 0.0)")
+
+        sea_level_var = find_sea_level_variable(rsl_hourly)
+        if station_dim and station_dim in sea_level_var.dims:
+            sea_level_series = sea_level_var.isel({station_dim: 0})
+        elif len(sea_level_var.dims) > 1:
+            sea_level_series = sea_level_var.squeeze()
+        else:
+            sea_level_series = sea_level_var
+
+    else:
+        # ---- Multi-station file ----
+        ds = _select_station(rsl_hourly, recordID, station_dim)
+
+        sn_val = ds['station_name'].values
+        station_name = sn_val.item() if hasattr(sn_val, 'item') else str(sn_val)
+        if isinstance(station_name, bytes):
+            station_name = station_name.decode('utf-8')
+        if not station_name or station_name == '':
+            station_name = f"Station {recordID}"
+
+        try:
+            raw_mhhw = ds['MHHW'].values.item()
+            if raw_mhhw > 50:
+                STNDtoMHHW = 0.001 * raw_mhhw
+                print(f"   MHHW from multi-station NetCDF: {raw_mhhw} mm -> {STNDtoMHHW:.4f} m")
+            else:
+                STNDtoMHHW = float(raw_mhhw)
+                print(f"   MHHW from multi-station NetCDF: {STNDtoMHHW:.4f} m")
+        except Exception as e:
+            STNDtoMHHW = 0.0
+            print(f"   WARNING: MHHW data not available ({type(e).__name__}: {e})")
+
+        try:
+            raw_mhhw = ds['MHHW'].values.item()
+            sea_level_series = (0.001 * ds['sea_level'] if raw_mhhw > 50
+                                else ds['sea_level'])
+        except (KeyError, Exception):
+            sea_level_series = 0.001 * ds['sea_level']
+
+    # ---- Common processing ----
+    sea_level_series = sea_level_series.sel(time=slice('1950', '2025'))
+    sea_level_series = sea_level_series.dropna('time')
+
+    monthly_max = sea_level_series.resample(time='1ME').max().squeeze()
+    t_monthly_max = sea_level_series.resample(time='1ME').map(lambda x: x.idxmax(dim='time'))
+    t_monthly_max['time'] = pd.to_datetime(t_monthly_max.values)
+
+    t_yearDay = (t_monthly_max['time'].dt.dayofyear
+                 + t_monthly_max['time'].dt.hour / 24
+                 + t_monthly_max['time'].dt.minute / 1440
+                 + t_monthly_max['time'].dt.second / 86400)
+    t_year = t_monthly_max['time'].dt.year
+    year0 = t_year[0].item()
+
+    t_yearDay = np.array(t_yearDay)
+    monthly_max = np.array(monthly_max)
+    t_monthly_max = np.array(t_monthly_max)
+    t_year = np.array(t_year)
+
+    t = (t_year - t_year[0]) + t_yearDay / 366
+
+    # Remove spuriously low monthly maxima
+    mean_mm = np.nanmean(monthly_max)
+    std_mm = np.nanstd(monthly_max)
+    mask = monthly_max >= (mean_mm - 3 * std_mm)
+    t = t[mask]
+    monthly_max = monthly_max[mask]
+    t_monthly_max = t_monthly_max[mask]
+
+    df = pd.DataFrame({'t': t, 'monthly_max': monthly_max, 't_monthly_max': t_monthly_max})
+    df = df.dropna()
+
+    print(f"   FINAL STNDtoMHHW value: {STNDtoMHHW:.4f} m")
+    print(f"   This will be used to convert from station datum to MHHW")
+
+    return df, STNDtoMHHW, station_name, year0
+
+
+def get_yearly_max_time_series(recordID, rsl_hourly):
+    """
+    Extract yearly-maxima time series and datum offset for a given station.
+
+    Column names in the returned DataFrame are kept identical to
+    ``get_monthly_max_time_series`` (``monthly_max``, ``t_monthly_max``) so
+    that all downstream code works without modification.
+
+    Returns
+    -------
+    df : DataFrame with columns t, monthly_max, t_monthly_max
+         (values are yearly maxima despite the column names)
+    STNDtoMHHW : float  (metres)
+    station_name : str
+    year0 : int
+    """
+    sea_level_series, STNDtoMHHW, station_name = _get_station_sea_level(recordID, rsl_hourly)
+
+    # ---- Common processing ----
+    sea_level_series = sea_level_series.sel(time=slice('1949-10', '2025'))
+    sea_level_series = sea_level_series.dropna('time')
+
+    yearly_max = sea_level_series.resample(time='YE-SEP').max().squeeze()
+    t_yearly_max = sea_level_series.resample(time='YE-SEP').map(lambda x: x.idxmax(dim='time'))
+    t_yearly_max['time'] = pd.to_datetime(t_yearly_max.values)
+
+    t_year = t_yearly_max['time'].dt.year
+    t_month = t_yearly_max['time'].dt.month
+
+    yearly_max = np.array(yearly_max)
+    t_yearly_max = np.array(t_yearly_max)
+    t_year = np.array(t_year)
+    t_month = np.array(t_month)
+
+    # Use water-year label (Oct–Sep) so t aligns with the YE-SEP resampling blocks
+    # and with the RL_best.nc Year axis.  Events in Oct–Dec belong to the next year.
+    water_year = t_year + (t_month >= 10).astype(int)
+    year0 = int(water_year[0])
+    t = (water_year - water_year[0]).astype(float)
+
+    # Remove spuriously low yearly maxima
+    mean_ym = np.nanmean(yearly_max)
+    std_ym = np.nanstd(yearly_max)
+    mask = yearly_max >= (mean_ym - 3 * std_ym)
+    t = t[mask]
+    yearly_max = yearly_max[mask]
+    t_yearly_max = t_yearly_max[mask]
+
+    df = pd.DataFrame({'t': t, 'monthly_max': yearly_max, 't_monthly_max': t_yearly_max})
+    df = df.dropna()
+
+    print(f"   FINAL STNDtoMHHW value: {STNDtoMHHW:.4f} m")
+    print(f"   This will be used to convert from station datum to MHHW")
+
+    return df, STNDtoMHHW, station_name, year0
+
+
+# ---------------------------------------------------------------------------
+# Data-validation utilities (used in batch pre-processing)
+# ---------------------------------------------------------------------------
+
+def validate_sea_level_data(df):
+    if df.empty:
+        raise ValueError("No valid sea level data found")
+    if df['sea_level'].isna().all():
+        raise ValueError("All sea level values are NaN")
+    extreme_values = df['sea_level'].abs() > 10
+    if extreme_values.any():
+        print(f"   Warning: {extreme_values.sum()} extreme sea level values found (>10m)")
+    print(f"   Loaded {len(df)} valid records from {df['date'].min()} to {df['date'].max()}")
+    return df
+
+
+def remove_outliers(df, column='sea_level', n_std=4):
+    mean_val = df[column].mean()
+    std_val = df[column].std()
+    mask = abs(df[column] - mean_val) < n_std * std_val
+    return df[mask].reset_index(drop=True)
+
+
+def calculate_monthly_climatology(df):
+    return df.groupby('month')['sea_level'].apply(lambda x: np.nanmean(x))
+
+
+def calculate_mma(df, monthly_climatology=None):
+    if monthly_climatology is None:
+        monthly_climatology = calculate_monthly_climatology(df)
+    return df.apply(lambda row: row['sea_level'] - monthly_climatology[row['month']], axis=1)
+
+
+def create_monthly_maxima(df):
+    return df.set_index('date').resample('ME').agg({'sea_level': 'max'})
+
+
+# ---------------------------------------------------------------------------
+# Directory helpers
+# ---------------------------------------------------------------------------
+
+def make_directories(rsl_xr, dirs):
+    """Ensure model output directories exist and create per-station sub-dirs."""
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    model_output_dir.mkdir(parents=True, exist_ok=True)
+
+    if 'record_id' in rsl_xr.coords:
+        id_coord = rsl_xr.record_id
+    elif 'station_id' in rsl_xr.coords:
+        id_coord = rsl_xr.station_id
+    else:
+        # single-station fallback
+        id_val = rsl_xr.attrs.get('id', rsl_xr.attrs.get('station_id', 'unknown'))
+        (model_output_dir / str(id_val)).mkdir(parents=True, exist_ok=True)
+        id_coord = None
+
+    if id_coord is not None:
+        for rid in id_coord:
+            (model_output_dir / str(rid.values)).mkdir(parents=True, exist_ok=True)
+
+    cleanup_files = ['best.txt', 'T.txt', 'CI.txt', 'Y.txt', 'mio.txt', 'scein.dat', 'sceout.dat']
+    for file_name in cleanup_files:
+        fp = run_dir / file_name
+        if fp.exists():
+            fp.unlink()
+
+
+def make_directoryDict(base_dir):
+    base_dir = Path(base_dir)
+    data_dir = base_dir / 'data'
+    return {
+        'data_dir':        data_dir,
+        'input_dir':       base_dir / 'model_input',
+        'model_output_dir': data_dir / 'GEV_model_output',
+        'CI_dir':          base_dir / 'covariates',
+        'run_dir':         data_dir / 'model_run',
+    }
+
+
+# ---------------------------------------------------------------------------
+# Combined NetCDF output helper
+# ---------------------------------------------------------------------------
+
+def combine_datasets(model_output_dir):
+    """Combine per-station RL_muN.nc files into a single multi-station Dataset."""
+    file_paths = glob.glob(str(model_output_dir / '**/RL_muN.nc'), recursive=True)
+    datasets = []
+    for file_path in file_paths:
+        try:
+            ds = xr.open_dataset(file_path, engine='netcdf4')
+        except Exception as e:
+            print(f"Warning: netcdf4 failed for {file_path} ({e}), trying h5netcdf...")
+            ds = xr.open_dataset(file_path, engine='h5netcdf')
+
+        record_id = int(ds.attrs.get('record_id'))
+        station_name = ds.attrs.get('station_name')
+        x = ds.attrs.get('x')
+
+        ds = ds.expand_dims({'record_id': [record_id]})
+        ds['x'] = xr.DataArray(x, dims=['x_dim'])
+        ds.attrs['station_name'] = station_name
+        datasets.append(ds)
+
+    try:
+        combined_ds = xr.concat(datasets, dim='record_id', combine_attrs='override')
+        print("Combined dataset created successfully.")
+    except Exception as e:
+        print(f"An error occurred during dataset concatenation: {e}")
+        return None
+
+    for attr in ['station_name', 'model_parameters', 'model_standard_error', 'model', 'x', 'record_id']:
+        combined_ds.attrs.pop(attr, None)
+
+    return combined_ds

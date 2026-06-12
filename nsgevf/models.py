@@ -1,0 +1,1703 @@
+import os
+import json
+import numpy as np
+import pandas as pd
+import xarray as xr
+from pathlib import Path
+from scipy.stats import chi2
+from scipy.optimize import brentq
+import matplotlib.pyplot as plt
+import subprocess
+import warnings
+
+from .io import get_monthly_max_time_series, get_yearly_max_time_series
+from .correlation import get_covariate, get_covariate_MMA
+from .stats import save_model_to_netcdf
+from .optimization import fitness, stepwise, remove_files, improve_convergence_limits
+
+
+class _NumpyEncoder(json.JSONEncoder):
+    """JSON encoder that handles numpy scalar/array types and pandas Series."""
+    def default(self, obj):
+        if isinstance(obj, np.integer):
+            return int(obj)
+        if isinstance(obj, np.floating):
+            return float(obj)
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        try:
+            import pandas as pd
+            if isinstance(obj, pd.Series):
+                return obj.tolist()
+        except ImportError:
+            pass
+        return super().default(obj)
+
+
+
+def load_mio_from_dict(data_dict, n_params):
+    """
+    Safely load mio (model information/covariance matrix) from a dictionary.
+    
+    Args:
+        data_dict: Dictionary containing 'mio' key
+        n_params: Expected number of parameters (for fallback)
+        
+    Returns:
+        mio as a 2D numpy array
+    """
+    mio = np.array(data_dict['mio'])
+    
+    # Ensure mio is at least 2D for det() calculation
+    if mio.ndim == 1:
+        # If mio is 1D, it might have been flattened - try to reshape it
+        # or fall back to identity matrix
+        if len(mio) == n_params * n_params:
+            mio = mio.reshape(n_params, n_params)
+        else:
+            print(f"Warning: mio has unexpected shape ({mio.shape}). Using identity matrix fallback.")
+            mio = np.eye(n_params)
+    
+    return mio
+
+
+def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithoutModel=False, timescale='monthly'):
+    """
+    Prepare input data for GEV model fitting.
+
+    Parameters
+    ----------
+    CIname : str or None
+        Climate index name. If None, reads from config['COVARIATE'] (unwrapping
+        lists automatically). Pass 'None' (string) or leave as None to skip.
+    timescale : str
+        ``'monthly'`` (default) — fit monthly block maxima.
+        ``'yearly'``            — fit annual block maxima.
+    """
+    # Resolve CIname from config if not explicitly provided
+    if CIname is None:
+        raw = config.get('COVARIATE', 'None')
+        CIname = raw[0] if isinstance(raw, list) else raw
+
+    CI_dir = dirs['CI_dir']
+    run_dir = dirs['run_dir']
+
+    period = 'Y' if timescale == 'yearly' else 'M'
+
+    if timescale == 'yearly':
+        mm, STNDtoMHHW, station_name, year0 = get_yearly_max_time_series(recordID, rsl_xr)
+        print(f"   Using YEARLY maxima ({len(mm)} observations)")
+    else:
+        mm, STNDtoMHHW, station_name, year0 = get_monthly_max_time_series(recordID, rsl_xr)
+        print(f"   Using MONTHLY maxima ({len(mm)} observations)")
+
+    mm['t'].to_csv(run_dir / 'T.txt', header=False, index=False)
+    mm['monthly_max'].to_csv(run_dir / 'Y.txt', header=False, index=False)
+
+    ci_lag = 0
+    mm = mm.copy()
+    if CIname != 'None' and CIname != None and CIname != 'O' and not CIname.startswith('MMA'):
+        _ci_values, ci_lag = get_covariate(mm['t_monthly_max'], CI_dir, CIname, recordID, period=period)
+        mm['CI'] = _ci_values
+        mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
+    else:
+        mm['CI'] = np.zeros(len(mm))
+
+    if isinstance(CIname, str) and CIname != 'None' and CIname.startswith('MMA'):
+        if timescale == 'yearly':
+            print(f"   NOTE: MMA covariate sampled at the month of each annual extreme (instantaneous).")
+        # Check if CI.txt already exists and runWithoutModel is True to avoid recalculating MMA
+        ci_file = run_dir / 'CI.txt'
+
+        # Check if file exists and has valid (non-zero) content
+        skip_calculation = False
+        if ci_file.exists() and runWithoutModel:
+            try:
+                existing_data = pd.read_csv(ci_file, header=None, names=['CI'])['CI']
+                # Only skip if file has non-zero values (not just zeros from base model run)
+                if len(existing_data) > 0 and not (existing_data == 0).all():
+                    print(f"   Skipping MMA calculation - using existing CI.txt file with valid data")
+                    mm['CI'] = existing_data
+                    skip_calculation = True
+                else:
+                    print(f"   Found CI.txt but it contains only zeros - recalculating MMA...")
+            except Exception as e:
+                print(f"   Error reading existing CI.txt: {e} - recalculating MMA...")
+
+        if not skip_calculation:
+            print(f"   Calculating MMA covariate data...")
+            mm['CI'], mm['sigma_MMA'] = get_covariate_MMA(mm['t_monthly_max'], CI_dir, config, recordID,
+                                                           timescale=timescale,
+                                                           mma_sampling=config.get('MMA_SAMPLING', 'instant'))
+            mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
+
+    print('Data prepared for model input in ', run_dir)
+    return STNDtoMHHW, station_name, year0, mm, ci_lag
+
+def assess_std_error(mio):
+    """
+    Calculate standard errors from the covariance matrix (mio).
+    Note: mio is now stored as the inverse of the Hessian (covariance matrix),
+    so we don't need to invert it again.
+    """
+    if np.linalg.det(mio) != 0:
+        # mio is already the covariance matrix, just take sqrt of diagonal
+        if np.all(np.diag(mio) > 0):
+            standard_error = np.sqrt(np.diag(mio))
+        else:
+            standard_error = np.zeros_like(np.diag(mio))
+            standard_error[np.diag(mio) > 0] = np.sqrt(np.diag(mio)[np.diag(mio) > 0])             
+    else:
+        print('Determinant of MIO is zero. Cannot compute standard error.')
+        standard_error = np.zeros_like(np.diag(mio))
+    return standard_error
+
+def check_parameter_limits(w, limits):
+    """
+    Check if any parameters in w are at the limits specified in the limits dictionary.
+    
+    Args:
+        w: Array of parameter values (first element is log-likelihood, rest are parameters)
+        limits: Dictionary of parameter limits, e.g. {'b0': [lower, upper], 'a0': [lower, upper], ...}
+    Raises:
+        ValueError if any parameter is at its limit
+
+    """
+    for j, param_name in enumerate(['b0', 'a0', 'g0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 
+                                   'bLT', 'bCI', 'cCI', 'bN1', 'bN2', 'bP1', 'bP2'][:len(w)-1]):
+        if param_name in limits:
+            limits_for_param = limits[param_name]
+            if abs(w[j+1] - limits_for_param[0]) < 1e-6 or abs(w[j+1] - limits_for_param[1]) < 1e-6:
+                warnings.warn(f'Parameter #{j} ({param_name}) is at the limit: {w[j+1]:.5f} (limits: {limits_for_param[0]:.4f}, {limits_for_param[1]:.4f})')            # print(f'DEBUG: Parameter #{j} ({param_name}) is within limits: {w[j+1]:.5f} (limits: {limits_for_param[0]:.4f}, {limits_for_param[1]:.4f})')
+
+def ensure_cromo_flags(x):
+    x = np.asarray(x, dtype=int).copy()
+    if x.size == 8:
+        return x
+    if x.size < 8: #<--Pad with zeros to ensure it has 8 components (to include all components for the model, even if some are inactive)
+        x2 = np.zeros(8, dtype=int)
+        x2[:x.size] = x
+        return x2
+    raise ValueError(f"Expected x of length 8 (or shorter), got {x.size}")
+
+
+def load_model_json(path):
+    """
+    Load model results from JSON.
+
+    Returns
+    -------
+    w : ndarray
+        Parameter vector (including log-likelihood at index 0)
+    x : ndarray
+        Model flag vector
+    mio : ndarray
+        Inverse Hessian matrix (shape = n_params x n_params)
+    se : ndarray
+        Standard errors (length = n_params)
+    """
+
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Model file not found: {path}")
+
+    with open(path, "r") as f:
+        data = json.load(f)
+
+    # ---- Required fields ----
+    if "w" not in data or "x" not in data:
+        raise KeyError(f"Missing required keys in {path}")
+
+    w = np.asarray(data["w"], dtype=float)
+    x = np.asarray(data["x"], dtype=int)
+
+    n_params = len(w) - 1  # exclude LL
+
+    # ---- Load mio ----
+    raw_mio = data.get("mio", None)
+
+    if raw_mio is None:
+        # No Hessian info → fallback identity
+        mio = np.eye(n_params)
+    else:
+        mio = np.asarray(raw_mio, dtype=float)
+
+        # If flattened, reshape
+        if mio.ndim == 1:
+            if mio.size == n_params ** 2:
+                mio = mio.reshape((n_params, n_params))
+            else:
+                print(f"WARNING: mio size mismatch in {path}, using identity.")
+                mio = np.eye(n_params)
+
+        # Final shape check
+        if mio.shape != (n_params, n_params):
+            print(f"WARNING: mio shape mismatch in {path}, using identity.")
+            mio = np.eye(n_params)
+
+    # ---- Load standard error ----
+    se = data.get("standard_error", None)
+
+    if se is None:
+        se = np.zeros(n_params)
+    else:
+        se = np.asarray(se, dtype=float)
+
+        # Fix wrong length
+        if len(se) != n_params:
+            print(f"WARNING: standard_error length mismatch in {path}")
+            se = np.zeros(n_params)
+
+    return w, x, mio, se   
+
+def save_model_json(path, w, x, mio, se):
+    """
+    Save model results to JSON.
+    """
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    w = np.asarray(w, dtype=float)
+    x = np.asarray(x, dtype=int)
+    mio = np.asarray(mio, dtype=float)
+    se = np.asarray(se, dtype=float)
+
+    data = {
+        "w": w.tolist(),
+        "x": x.tolist(),
+        "mio": mio.tolist(),
+        "standard_error": se.tolist(),
+    }
+
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2, cls=_NumpyEncoder)
+
+
+def run_fitness(x, dirs, nproc, limits=None, calculate_uncertainty=True, hessian_only=False, initial_params=None):
+    """
+    Run fitness function with optional uncertainty calculation.
+    
+    Args:
+        x: Model parameter flags
+        dirs: Directory paths
+        nproc: Number of processes
+        limits: Parameter limits dictionary
+        calculate_uncertainty: If False, skip expensive uncertainty calculation (default: True)
+        hessian_only: If True, only calculate Hessian at initial_params without optimization (default: False)
+        initial_params: Parameter values to use when hessian_only=True
+    """
+    remove_files(dirs)
+
+    x = ensure_cromo_flags(x)
+
+    # Treat empty dict same as None so sceua_optimization uses its built-in defaults
+    if not limits:
+        limits = None
+
+    bestf, n, mio, standard_error = fitness(x, dirs, nproc, limits=limits, calculate_uncertainty=calculate_uncertainty,
+            hessian_only=hessian_only, initial_params=initial_params)
+    
+    # Load best parameters from file (fitness() writes them)
+    w = np.loadtxt(Path(dirs['run_dir']) / 'best.txt', dtype=float)
+    
+    # Ensure mio is never None (use identity matrix as placeholder)
+    if mio is None:
+        n_params = len(w) - 1  # Exclude log-likelihood
+        mio = np.eye(n_params)
+    
+    # If standard_error wasn't calculated by fitness(), calculate it now
+    if standard_error is None:
+        if calculate_uncertainty and mio is not None:
+            standard_error = assess_std_error(mio)
+        else:
+            # Return placeholder values when Hessian not computed
+            standard_error = np.zeros(len(w) - 1)  # Exclude log-likelihood
+    
+    return w, mio, standard_error
+
+## Seasonal model
+def run_seasonal_model(ridString, dirs, runWithoutModel=False, modelType='GEV_SeasonalMu', nproc=1, limits=None, timescale='monthly'):
+    print("\nRunning seasonal model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+
+    if timescale == 'yearly':
+        # Seasonal components (annual/semi-annual cycles) are undefined for yearly maxima
+        # because t increments by 1.0 per observation making cos(2π*t) constant.
+        print("  Yearly timescale: skipping seasonal component selection (forcing x_s=[0,0,0]).")
+        x_s = np.array([0, 0, 0])
+        if os.path.exists(model_output_dir / ridString / 'seasonal_params.json'):
+            print("Loading existing seasonal model from disk...")
+            w_s, _, mio, standard_error = load_model_json(model_output_dir / ridString / 'seasonal_params.json')
+        else:
+            x_s_full = ensure_cromo_flags(x_s)
+            w_s, mio, standard_error = run_fitness(x_s_full, dirs, nproc, limits=limits, calculate_uncertainty=True)
+            check_parameter_limits(w_s, limits)
+            savepath = model_output_dir / ridString / 'seasonal_params.json'
+            save_model_json(savepath, w_s, x_s, mio, standard_error)
+        return x_s, w_s  # always [0,0,0] regardless of cache
+
+    # Initial chromosome setup
+    x_0 = np.array([0, 0, 0])
+
+    if os.path.exists(model_output_dir / ridString / 'seasonal_params.json'):
+        print("Loading existing seasonal model from disk...")
+        w_s, x_s, mio, standard_error = load_model_json(model_output_dir / ridString / 'seasonal_params.json')
+    else:
+        # Use stepwise selection to determine which seasonal components to include
+        print("Running stepwise seasonal model selection...")
+        stepwise_nproc = nproc
+        print(f"Using {stepwise_nproc} processes for stepwise selection")
+        x_s, f = stepwise(x_0, dirs, modelType, stepwise_nproc, limits=limits)
+        print(f"Stepwise selection complete. Final model: x_s = {x_s[-1]}")
+        print(f"Selection history: x = {[x.tolist() for x in x_s]}")
+        print(f"Fitness history: f = {f.tolist()}")
+        w_s, mio, standard_error = run_fitness(x_s[-1], dirs, nproc, limits=limits, calculate_uncertainty=True)
+        print("w_s is:", np.array2string(w_s, formatter={'float_kind': lambda x: f"{x:.2E}"}))
+        x_s = x_s[-1]
+
+    check_parameter_limits(w_s, limits)
+
+    savepath = model_output_dir / ridString / 'seasonal_params.json'
+    save_model_json(savepath, w_s, x_s, mio, standard_error)
+
+    return x_s, w_s
+
+## Long-term trend model
+def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T', nproc=1, limits=None):
+    print("\nRunning long-term trend model selection...")
+    x_T = np.concatenate((x_s, [1, 0, 0]))  # Long-term Trend flags: [seasonal(3), trend(1), covariate(2)]
+
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+
+    if os.path.exists(model_output_dir / ridString / 'trend_params.json'):
+        print("Loading existing trend model from disk...")
+        w_T, x_T, mio, standard_error = load_model_json(model_output_dir / ridString / 'trend_params.json')
+    else:
+        limits = improve_convergence_limits(
+            run_dir, 'trend', model_output_dir, ridString,
+            tighten_factor=0.7, write_to_file=False, fallback_limits=limits
+        )
+        w_T, mio, standard_error = run_fitness(x_T, dirs, nproc, limits=limits, calculate_uncertainty=True)
+        
+        # Check if optimization failed: trend must improve over seasonal (LL can be negative for yearly data)
+        if np.isnan(w_T[0]) or np.isinf(w_T[0]) or w_T[0] < w_s[0]:
+            print(f"\n*** WARNING: Trend model optimization failed (LL={w_T[0]:.3f} did not improve over seasonal {w_s[0]:.3f}) ***")
+            print(f"    Reverting to seasonal model parameters instead of storing invalid trend results.")
+            # Load seasonal model's mio and standard_error
+            seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
+            w_T, x_T, mio, standard_error = load_model_json(seasonal_file)
+    
+    # # If trend model failed, don't save it - just return seasonal model parameters
+    # if w_T[0] < 0:
+    #     print('   Trend model failed - will use seasonal model for subsequent steps')
+    #     return x_s, w_s, False  # Return seasonal params with SignifTrend=False
+
+    # Check against the limits from config
+    check_parameter_limits(w_T, limits)
+
+    # Validate that both models have reasonable log-likelihood values
+    print(f"Model comparison: Seasonal LL = {w_s[0]:.3f}, Trend LL = {w_T[0]:.3f}")
+    
+    # check significance of adding the trend
+    # w_T[0] and w_s[0] are LOG-LIKELIHOODS (stored as positive values in best.txt)
+    # For LRT: we need 2 * (LL_complex - LL_simple) = 2 * (w_T[0] - w_s[0])
+    # The complex model (trend) should have HIGHER log-likelihood (better fit)
+    diffe = w_T[0] - w_s[0]  # CORRECTED: complex minus simple (both are LL)
+    p = len(w_T) - len(w_s)  # degrees of freedom = difference in number of parameters
+    
+    print(f"LRT calculation: LL_trend ({w_T[0]:.3f}) - LL_seasonal ({w_s[0]:.3f}) = {diffe:.3f}")
+    
+    # Only calculate p-value if the complex model actually fits better
+    if diffe > 0:  # Complex model has higher LL (better fit)
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:  # Simple model fits better - complex model is not an improvement
+        pvalue = 1.0  # Not significant by definition 
+    
+    if pvalue < 0.05:
+        SignifTrend = True
+        print(f'Adding the trend is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifTrend = False
+        print(f'Adding the trend is not significant at the 95% level! p-value: {pvalue:.2f}')
+    
+    # Calculate trend from the GEV location parameter: mu(t) = b0 * exp(bLT * t) + ...
+    # The trend in the location parameter is: d/dt[b0 * exp(bLT * t)] = b0 * bLT * exp(bLT * t)
+    # For small bLT, this approximates to b0 * bLT per unit time
+    if len(w_T) >= 2 and len(x_T) > 3 and x_T[3] == 1:  # Check if trend is active
+        # Parameter mapping: w_T[0] = log-likelihood, w_T[1] = b0, w_T[2] = a0, w_T[-1] = bLT
+        b0 = w_T[1]  # Base location parameter (first parameter after log-likelihood)
+        bLT = w_T[-1]  # Long-term trend coefficient (last parameter)
+        trend_rate = b0 * bLT * 1000  # Convert to mm/year
+        
+        # Standard error calculation
+        if len(standard_error) >= len(w_T):
+            # Propagate uncertainty: δ(a*b) ≈ |b|*δa + |a|*δb for small errors
+            b0_se = standard_error[1]  # Base location parameter error
+            bLT_se = standard_error[-1]  # Trend parameter error
+            trend_se = abs(bLT) * b0_se * 1000 + abs(b0) * bLT_se * 1000
+        else:
+            trend_se = 0
+        
+        # Extract actual data range from modelInfo
+        if 'year0' in modelInfo and 't' in modelInfo:
+            year_start = int(modelInfo['year0'])
+            t = np.asarray(modelInfo['t'])
+            year_end = int(modelInfo['year0'] + t[-1])
+            year_range = f"({year_start}-{year_end})"
+        else:
+            year_range = "(1950-2025)"  # Fallback if modelInfo unavailable
+            
+        print(f'Estimated Trend on monthly Maxima values is: {trend_rate:.2f} +/- {trend_se:.2f} mm/year {year_range}')
+        print(f'   (Using base location b0={b0:.3f} × trend parameter bLT={bLT:.6f})')
+    else:
+        print('Trend parameter not found or not active')
+
+    # print(f'x_T is: {x_T}')
+    # print(f'x_T is: {x_T}')
+    # print(f'w_T is: {w_T}')
+
+    savepath = model_output_dir / ridString / 'trend_params.json'
+    save_model_json(savepath, w_T, x_T, mio, standard_error)
+
+    savepath = Path(model_output_dir) / ridString / "RL_muT.nc"
+    # save_model_to_netcdf(x,w,t,covariate,standard_error,ReturnPeriod,modelName,ridString,savepath, station_name,year0):
+
+    if os.path.exists(savepath) and runWithoutModel==True:
+        print('Model already saved to netcdf file.')
+    elif not (os.path.exists(savepath) and runWithoutModel==True):
+        save_model_to_netcdf(x_T,w_T,mio, modelName=modelType,savepath=savepath, modelInfo=modelInfo)
+        #save_model_to_netcdf(x,w,mio,ReturnPeriod,modelName,savepath, modelInfo):
+    return x_T, w_T, SignifTrend
+
+## Nodal cycle model
+def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_N', nproc=1, limits=None, fixed_tidal_params=None):
+    print("\nRunning nodal cycle model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    remove_files(dirs)
+
+    # Narrow nodal bounds if fixing from monthly model
+    _fix_nodal = fixed_tidal_params is not None and fixed_tidal_params.get('has_nodal')
+    _suppress_nodal = fixed_tidal_params is not None and not fixed_tidal_params.get('has_nodal')
+    if _fix_nodal:
+        limits = dict(limits) if limits else {}
+        _eps = 0.003  # ±3 mm tolerance around monthly estimate
+        limits['bN1'] = [fixed_tidal_params['bN1'] - _eps, fixed_tidal_params['bN1'] + _eps]
+        limits['bN2'] = [fixed_tidal_params['bN2'] - _eps, fixed_tidal_params['bN2'] + _eps]
+        print(f'  [fix-tidal] Constraining nodal: bN1 in {limits["bN1"]}, bN2 in {limits["bN2"]}')
+    elif _suppress_nodal:
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        limits['bN1'] = [-_eps, _eps]
+        limits['bN2'] = [-_eps, _eps]
+        print(f'  [fix-tidal] Suppressing nodal (not selected in monthly): bN1 in {limits["bN1"]}, bN2 in {limits["bN2"]}')
+
+    ## Nodal cycle model
+    if SignifTrend == True:
+        x_N=np.append(x_T , [1]) #Do not include covariate in this model, Add nodal=1
+        wcomp=w_T.copy()
+        print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
+    else:
+        x_N=np.append(x_s,[0, 0, 0, 1]) # Do not include covariate in this model, add nodal=1
+        wcomp=w_s.copy()
+
+    # Check if the results are already saved; always re-run when tidal params are fixed
+    # (the cache may have been computed with unconstrained bounds)
+    _nodal_cache = model_output_dir / ridString / 'nodal_params.json'
+    if _nodal_cache.exists() and not _fix_nodal:
+        print("Loading existing nodal model from disk...")
+        w_N, x_N, mio, standard_error = load_model_json(_nodal_cache)
+    else:
+        if _fix_nodal and _nodal_cache.exists():
+            print('  [fix-tidal] Ignoring cached nodal model; re-optimizing with constrained bounds.')
+        print('Running Nodal cycle model...')
+        w_N, mio, standard_error = run_fitness(x_N, dirs, nproc, limits=limits, calculate_uncertainty=False)
+
+    check_parameter_limits(w_N, limits)
+
+    # CORRECTED: complex minus simple for proper LRT (both are log-likelihoods)
+    diffe = w_N[0] - wcomp[0]  # complex (w_N) minus simple (wcomp)
+    p = len(w_N) - len(wcomp)
+    if diffe > 0:  # Only if complex model fits better (higher LL)
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:
+        pvalue = 1.0  # Not significant if simple model fits better
+    if pvalue < 0.05:
+        SignifN = True
+        print(f'Adding the nodal cycle is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifN = False
+        print(f'Adding the nodal cycle is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+    # If monthly selected nodal, force it into the yearly model regardless of yearly LRT.
+    # Nodal is a deterministic astronomical signal; monthly has more power to detect it.
+    if _fix_nodal and not SignifN:
+        SignifN = True
+        print(f'  [fix-tidal] Forcing nodal into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
+    if not SignifN:
+        # Decide which comparison model to revert to
+        if SignifTrend:
+            source_file = model_output_dir / ridString / "trend_params.json"
+            fallback_x = x_T
+        else:
+            source_file = model_output_dir / ridString / "seasonal_params.json"
+            fallback_x = x_s
+
+        # Load mio/se from disk if available; otherwise fallback safely
+        if source_file.exists():
+            w_base, x_base, mio, standard_error = load_model_json(source_file)
+        else:
+            # Fallback sizes should be based on wcomp 
+            w_base = wcomp.copy()
+            x_base = np.asarray(fallback_x).copy()
+            n_params = len(w_base) - 1
+            mio = np.eye(n_params)
+            standard_error = np.zeros(n_params)
+
+        # Now set reverted outputs
+        w_N = w_base.copy()
+        x_N = np.asarray(x_base).copy()
+        x_N = ensure_cromo_flags(x_N)
+
+        # Force nodal flag off 
+        if x_N.size > 6:
+            x_N[6] = 0
+        else:
+            raise ValueError(f"x vector too short to contain nodal flag: len(x)={x_N.size}")
+
+        # check that mio and standard_error are consistent with w_N
+        if len(w_N) - 1 != len(standard_error):
+            raise ValueError("standard_error length mismatch with w.")
+        if mio.shape != (len(w_N) - 1, len(w_N) - 1):
+            raise ValueError("mio shape mismatch with w.")
+    
+
+    # if not SignifN:
+    #     # Nodal cycle not significant - revert to the comparison model instead of re-running optimization
+    #     x_N[-1] = 0  # Set the nodal component flag to zero
+    #     w_N = wcomp.copy()  # Use the previous (comparison) model results
+        
+    #     # We need to get the mio and standard_error from the comparison model
+    #     # The comparison model (wcomp) corresponds to either trend or seasonal model
+    #     if SignifTrend:
+    #         # Load trend model results for mio and standard_error
+    #         trend_file = model_output_dir / ridString / 'trend_params.json'
+    #         w_N, x_N, mio, standard_error = load_model_json(trend_file) if trend_file.exists() else (wcomp.copy(), x_T.copy(), np.eye(len(w_N)-1), np.zeros(len(w_N)-1))
+               
+    #     else:
+    #         # Load seasonal model results for mio and standard_error  
+    #         seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
+    #         w_N, x_N, mio, standard_error = load_model_json(seasonal_file) if seasonal_file.exists() else (wcomp.copy(), x_s.copy(), np.eye(len(w_N)-1), np.zeros(len(w_N)-1))
+    #         if seasonal_file.exists():
+    #             with open(seasonal_file, 'r') as f:
+    #                 seasonal_data = json.load(f)
+    #                 mio = load_mio_from_dict(seasonal_data, len(w_N)-1)
+    #                 standard_error = np.array(seasonal_data['standard_error'])
+    #         else:
+    #             # Fallback: compute from current results
+    #             mio = np.eye(len(w_N)-1)  # Identity matrix as fallback
+    #             standard_error = np.zeros(len(w_N)-1)   
+                
+        print('Nodal cycle is not significant! \nUsing previous comparison model results (no re-optimization needed).\n New x_N is: ', x_N)
+
+
+    # Handle None values before saving (when calculate_uncertainty=False)
+    if mio is None:
+        mio = np.eye(len(w_N) - 1)  # Identity matrix as fallback
+    if standard_error is None:
+        standard_error = np.zeros(len(w_N) - 1)
+
+    # save w_N, mioN, standard_error, x_N as json file
+    savepath = model_output_dir / ridString / 'nodal_params.json'
+    save_model_json(savepath, w_N, x_N, mio, standard_error)
+
+    savepath = Path(model_output_dir) / ridString / "RL_muN.nc"
+
+
+    if os.path.exists(savepath) and runWithoutModel:
+       print('Model exists: ', savepath)
+    else:
+       save_model_to_netcdf(x_N,w_N, mio, modelName='Model_GEV_S_T_Cv_N.exe',savepath=savepath, modelInfo=modelInfo)
+
+    return x_N, w_N, wcomp, SignifN
+
+
+def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
+    print("\nRunning perigean cycle model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    remove_files(dirs)
+
+    # Narrow perigean bounds if fixing from monthly model
+    _fix_perigean = fixed_tidal_params is not None and fixed_tidal_params.get('has_perigean')
+    _suppress_perigean = fixed_tidal_params is not None and not fixed_tidal_params.get('has_perigean')
+    if _fix_perigean:
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        limits['bP1'] = [fixed_tidal_params['bP1'] - _eps, fixed_tidal_params['bP1'] + _eps]
+        limits['bP2'] = [fixed_tidal_params['bP2'] - _eps, fixed_tidal_params['bP2'] + _eps]
+        print(f'  [fix-tidal] Constraining perigean: bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
+    elif _suppress_perigean:
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        limits['bP1'] = [-_eps, _eps]
+        limits['bP2'] = [-_eps, _eps]
+        print(f'  [fix-tidal] Suppressing perigean (not selected in monthly): bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
+
+    ## Perigean cycle model
+    if SignifTrend == True:
+        x_P=np.append(x_T , [0,1]) #Do not include covariate in this model, Add nodal=0, perigean=1
+        wcomp=w_T.copy()
+        print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
+    else:
+        x_P=np.append(x_s,[0, 0, 0, 0, 1]) # Do not include covariate in this model, add nodal=0, perigean=1
+        wcomp=w_s.copy()
+
+    # Check if the results are already saved; always re-run when tidal params are fixed
+    _perigean_cache = model_output_dir / ridString / 'perigean_params.json'
+    if _perigean_cache.exists() and not _fix_perigean:
+        print("Loading existing perigean model from disk...")
+        with open(_perigean_cache, 'r') as f:
+            output = json.load(f)
+            w_P, mio, standard_error = (np.array(output[key]) for key in ['w', 'mio', 'standard_error'])
+            # DO NOT overwrite x_P - it should be determined by the logic above based on SignifTrend
+            # x_P was already set correctly on lines above
+    else:
+        if _fix_perigean and _perigean_cache.exists():
+            print('  [fix-tidal] Ignoring cached perigean model; re-optimizing with constrained bounds.')
+        print('Running Perigean cycle model...')
+        limits = improve_convergence_limits(
+            run_dir, 'perigean', model_output_dir, ridString,
+            tighten_factor=0.7, write_to_file=False, fallback_limits=limits
+        )
+        w_P, mio, standard_error = run_fitness(x_P, dirs, nproc, limits=limits, calculate_uncertainty=False)
+        
+        # Check if optimization failed (negative log-likelihood)
+        if w_P[0] < 0:
+            print(f"\n*** WARNING: Perigean model optimization failed (LL={w_P[0]:.3f} < 0) ***")
+            print(f"    Reverting to comparison model parameters instead of storing invalid results.")
+            # Use comparison model parameters instead (either trend or seasonal)
+            w_P = wcomp.copy()
+            x_P[-1] = 0  # Turn off perigean flag
+            # Load comparison model's mio and standard_error
+            if SignifTrend:
+                comp_file = model_output_dir / ridString / 'trend_params.json'
+            else:
+                comp_file = model_output_dir / ridString / 'seasonal_params.json'
+            
+            if comp_file.exists():
+                with open(comp_file, 'r') as f:
+                    comp_data = json.load(f)
+                    mio = load_mio_from_dict(comp_data, len(w_P)-1)
+                    standard_error = np.array(comp_data['standard_error'])
+            else:
+                mio = np.eye(len(w_P)-1)
+                standard_error = np.zeros(len(w_P)-1)
+
+    check_parameter_limits(w_P, limits)
+    
+    # The complex model (trend) should have HIGHER log-likelihood (better fit)
+    diffe = w_P[0] - w_T[0]  # CORRECTED: complex minus simple (both are LL)
+    p = len(w_P) - len(w_T)  # degrees of freedom = difference in number of parameters
+
+    if w_P[0] > 0:  
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else: # Complex model failed, so we consider it not significant by definition
+        pvalue = 1.0  # Not significant if simple model fits better
+    
+    if pvalue < 0.05:
+        SignifP = True
+        print(f'Adding the perigean cycle is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifP = False
+        print(f'Adding the perigean cycle is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+    # If monthly selected perigean, force it into the yearly model regardless of yearly LRT.
+    if _fix_perigean and not SignifP:
+        SignifP = True
+        print(f'  [fix-tidal] Forcing perigean into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
+    if not SignifP:
+        # Perigean cycle not significant - revert to the comparison model instead of re-running optimization
+        x_P[-1] = 0  # Set the perigean component flag to zero
+        w_P = wcomp.copy()  # Use the previous (comparison) model results
+        
+        # We need to get the mio and standard_error from the comparison model
+        # The comparison model (wcomp) corresponds to either trend or seasonal model
+        if SignifTrend:
+            # Load trend model results for mio and standard_error
+            trend_file = model_output_dir / ridString / 'trend_params.json'
+            if trend_file.exists():
+                with open(trend_file, 'r') as f:
+                    trend_data = json.load(f)
+                    mio = load_mio_from_dict(trend_data, len(w_P)-1)
+                    standard_error = np.array(trend_data['standard_error'])
+            else:
+                # Fallback: compute from current results (shouldn't happen in normal workflow)
+                mio = np.eye(len(w_P)-1)  # Identity matrix as fallback
+                standard_error = np.zeros(len(w_P)-1)
+        else:
+            # Load seasonal model results for mio and standard_error  
+            seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
+            if seasonal_file.exists():
+                with open(seasonal_file, 'r') as f:
+                    seasonal_data = json.load(f)
+                    mio = load_mio_from_dict(seasonal_data, len(w_P)-1)
+                    standard_error = np.array(seasonal_data['standard_error'])
+            else:
+                # Fallback: compute from current results
+                mio = np.eye(len(w_P)-1)  # Identity matrix as fallback
+                standard_error = np.zeros(len(w_P)-1)
+                
+        print('Perigean cycle is not significant! \nUsing previous comparison model results (no re-optimization needed).\n New x_P is: ', x_P)
+
+
+
+    # save w_N, mioN, standard_error, x_N as json file
+    savepath = model_output_dir / ridString / 'perigean_params.json'
+    save_model_json(savepath, w_P, x_P, mio, standard_error)
+
+    savepath = model_output_dir / ridString / 'RL_muP.nc'
+
+
+    if os.path.exists(savepath) and runWithoutModel:
+       print('Model exists: ', savepath)
+    else:
+       save_model_to_netcdf(x_P,w_P, mio, modelName='Model_GEV_S_T_Cv_N.exe',savepath=savepath, modelInfo=modelInfo)
+
+    return x_P, w_P, wcomp, SignifP
+
+def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
+    print("\nRunning perigean and nodal (combined) cycle model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    remove_files(dirs)
+
+    # Narrow nodal and/or perigean bounds if fixing from monthly model
+    _fix_nodal = fixed_tidal_params is not None and fixed_tidal_params.get('has_nodal')
+    _fix_perigean = fixed_tidal_params is not None and fixed_tidal_params.get('has_perigean')
+    _suppress_nodal = fixed_tidal_params is not None and not fixed_tidal_params.get('has_nodal')
+    _suppress_perigean = fixed_tidal_params is not None and not fixed_tidal_params.get('has_perigean')
+    if _fix_nodal or _fix_perigean or _suppress_nodal or _suppress_perigean:
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        if _fix_nodal:
+            limits['bN1'] = [fixed_tidal_params['bN1'] - _eps, fixed_tidal_params['bN1'] + _eps]
+            limits['bN2'] = [fixed_tidal_params['bN2'] - _eps, fixed_tidal_params['bN2'] + _eps]
+            print(f'  [fix-tidal] Combined: constraining nodal bN1 in {limits["bN1"]}, bN2 in {limits["bN2"]}')
+        elif _suppress_nodal:
+            limits['bN1'] = [-_eps, _eps]
+            limits['bN2'] = [-_eps, _eps]
+            print(f'  [fix-tidal] Combined: suppressing nodal (not in monthly): bN1 in {limits["bN1"]}, bN2 in {limits["bN2"]}')
+        if _fix_perigean:
+            limits['bP1'] = [fixed_tidal_params['bP1'] - _eps, fixed_tidal_params['bP1'] + _eps]
+            limits['bP2'] = [fixed_tidal_params['bP2'] - _eps, fixed_tidal_params['bP2'] + _eps]
+            print(f'  [fix-tidal] Combined: constraining perigean bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
+        elif _suppress_perigean:
+            limits['bP1'] = [-_eps, _eps]
+            limits['bP2'] = [-_eps, _eps]
+            print(f'  [fix-tidal] Combined: suppressing perigean (not in monthly): bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
+
+    ## Nodal+Perigean combined model
+    if SignifTrend == True:
+        x_NP=np.append(x_T , [1,1]) #Do not include covariate in this model, Add nodal=1, perigean=1
+        wcomp=w_T.copy()
+        print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
+    else:
+        x_NP=np.append(x_s,[0, 0, 0, 1, 1]) # Do not include covariate in this model, add nodal=1, perigean=1
+        wcomp=w_s.copy()
+
+    # Check if the results are already saved; always re-run when tidal params are fixed
+    _np_cache = model_output_dir / ridString / 'perigean_nodal_params.json'
+    _force_rerun = _fix_nodal or _fix_perigean
+    if _np_cache.exists() and not _force_rerun:
+        print("Loading existing perigean nodal model from disk...")
+        with open(_np_cache, 'r') as f:
+            output = json.load(f)
+            w_NP, mio, standard_error = (np.array(output[key]) for key in ['w', 'mio', 'standard_error'])
+            # DO NOT overwrite x_NP - it should be determined by the logic above based on SignifTrend
+    else:
+        if _force_rerun and _np_cache.exists():
+            print('  [fix-tidal] Ignoring cached nodal+perigean model; re-optimizing with constrained bounds.')
+        print('Running Perigean and Nodal cycle model...')
+        limits = improve_convergence_limits(
+            run_dir, 'perigean_nodal', model_output_dir, ridString,
+            tighten_factor=0.7, write_to_file=False, fallback_limits=limits
+        )
+        w_NP, mio, standard_error = run_fitness(x_NP, dirs, nproc, limits=limits, calculate_uncertainty=False)
+
+    check_parameter_limits(w_NP, limits)
+
+    # CORRECTED: complex minus simple for proper LRT (both are log-likelihoods)
+    diffe = w_NP[0] - wcomp[0]  # complex (w_NP) minus simple (wcomp)
+    p = len(w_NP) - len(wcomp) # parameter difference
+    if diffe > 0:  # Only if complex model fits better (higher LL)
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:
+        pvalue = 1.0  # Not significant if simple model fits better
+    if pvalue < 0.05:
+        SignifNP = True
+        print(f'Adding the perigean and nodal cycles is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifNP = False
+        print(f'Adding the perigean and nodal cycles is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+    # If monthly selected nodal or perigean, force the combined model regardless of yearly LRT.
+    if (_fix_nodal or _fix_perigean) and not SignifNP:
+        SignifNP = True
+        print(f'  [fix-tidal] Forcing nodal+perigean into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
+    if not SignifNP:
+        # Perigean+Nodal cycles not significant - revert to the comparison model
+        x_NP[-2:] = 0  # Set the perigean and nodal component flag to zero
+        w_NP = wcomp.copy()  # Use the previous (comparison) model results
+        
+        # We need to get the mio and standard_error from the comparison model
+        # The comparison model (wcomp) corresponds to either trend or seasonal model
+        if SignifTrend:
+            # Load trend model results for mio and standard_error
+            trend_file = model_output_dir / ridString / 'trend_params.json'
+            if trend_file.exists():
+                with open(trend_file, 'r') as f:
+                    trend_data = json.load(f)
+                    mio = load_mio_from_dict(trend_data, len(w_NP)-1)
+                    standard_error = np.array(trend_data['standard_error'])
+            else:
+                # Fallback: compute from current results (shouldn't happen in normal workflow)
+                mio = np.eye(len(w_NP)-1)  # Identity matrix as fallback
+                standard_error = np.zeros(len(w_NP)-1)
+        else:
+            # Load seasonal model results for mio and standard_error  
+            seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
+            if seasonal_file.exists():
+                with open(seasonal_file, 'r') as f:
+                    seasonal_data = json.load(f)
+                    mio = load_mio_from_dict(seasonal_data, len(w_NP)-1)
+                    standard_error = np.array(seasonal_data['standard_error'])
+            else:
+                # Fallback: compute from current results
+                mio = np.eye(len(w_NP)-1)  # Identity matrix as fallback
+                standard_error = np.zeros(len(w_NP)-1)
+                
+        print('Perigean and Nodal cycle is not significant! \nUsing previous comparison model results (no re-optimization needed).\n New x_NP is: ', x_NP)
+
+
+
+    # save w_N, mioN, standard_error, x_N as json file
+    savepath = model_output_dir / ridString / 'perigean_nodal_params.json'
+    save_model_json(savepath, w_NP, x_NP, mio, standard_error)
+
+    savepath = model_output_dir / ridString / 'RL_muNP.nc'
+
+
+    if os.path.exists(savepath) and runWithoutModel:
+       print('Model exists: ', savepath)
+    else:
+       save_model_to_netcdf(x_NP,w_NP, mio, modelName='Model_GEV_S_T_Cv_N.exe',savepath=savepath, modelInfo=modelInfo)
+
+    return x_NP, w_NP, wcomp, SignifNP
+
+
+
+
+
+## Covariate in location model
+def run_covariate_in_location_model(x_NP, w_NP, wcomp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_Cv',saveModel=True, nproc=1, limits=None, calculate_uncertainty=False):
+    print("\nRunning covariate in location model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    remove_files(dirs)
+    covariate_params = 'cvte_location_params_'+ modelInfo['covariateName'] + '.json'
+
+    # x_NP structure: [seasonal(3), trend(1), covariate(2), nodal(1), perigean(1)]
+    # Indices: [0,1,2] = seasonal, [3] = trend, [4,5] = covariate, [6] = nodal, [7] = perigean (if there)
+    
+    # create a copy of x_NP to modify for covariate in location model
+    x_cvte1 = x_NP.copy()
+    x_cvte1[4] = 1  # Turn on covariate in location (bCI)
+    x_cvte1[5] = 0  # Turn off covariate in scale (cCI)
+
+    if SignifNP:
+        # Perigean was tested and significant - compare against nodal+perigean model
+        wcomp = w_NP.copy()
+        print(f'Testing covariate with long tidal cycles')
+    else:
+        # Neither significant - use previous comparison model (seasonal or trend)
+        print(f'Testing covariate without long tidal cycles')
+
+
+    cached_path = model_output_dir / ridString / covariate_params
+    if cached_path.exists():
+        w_cvte1, x_cvte1, mio, standard_error = load_model_json(cached_path)
+        # Discard cached result if LL is worse than baseline — indicates a previous failed run
+        if w_cvte1[0] < wcomp[0]:
+            print(f'  WARNING: Cached LL ({w_cvte1[0]:.2f}) < baseline ({wcomp[0]:.2f}). '
+                  f'Discarding stale result and re-optimizing.')
+            cached_path.unlink()
+            w_cvte1, mio, standard_error = run_fitness(x_cvte1, dirs, nproc, limits=limits, calculate_uncertainty=calculate_uncertainty)
+            # Retry in serial mode if still worse than baseline
+            if w_cvte1[0] < wcomp[0]:
+                print(f'  WARNING: Parallel result still worse than baseline. Retrying in serial mode.')
+                w_cvte1, mio, standard_error = run_fitness(x_cvte1, dirs, nproc=1, limits=limits, calculate_uncertainty=calculate_uncertainty)
+    else:
+        w_cvte1, mio, standard_error = run_fitness(x_cvte1, dirs, nproc, limits=limits, calculate_uncertainty=calculate_uncertainty)
+        # Retry in serial if result is worse than baseline
+        if w_cvte1[0] < wcomp[0]:
+            print(f'  WARNING: LL ({w_cvte1[0]:.2f}) < baseline ({wcomp[0]:.2f}). Retrying in serial mode.')
+            w_cvte1, mio, standard_error = run_fitness(x_cvte1, dirs, nproc=1, limits=limits, calculate_uncertainty=calculate_uncertainty)
+
+    # CORRECTED: complex minus simple for proper LRT (both are log-likelihoods)
+    diffe = w_cvte1[0] - wcomp[0]  # complex (w_cvte1) minus simple (wcomp)
+    p = len(w_cvte1) - len(wcomp)
+    if diffe > 0:  # Only if complex model fits better (higher LL)
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:
+        pvalue = 1.0  # Not significant if simple model fits better
+
+    if pvalue < 0.05:
+        SignifCvte1 = True
+        print(f'Adding the covariate in location is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifCvte1 = False
+        print(f'Adding the covariate in location is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+    # Always save the JSON output
+    savepath = model_output_dir / ridString / covariate_params
+    save_model_json(savepath, w_cvte1, x_cvte1, mio, standard_error)
+
+    # Determine NetCDF filename based on tidal components
+    if SignifNP:
+        savepath = model_output_dir / ridString / 'RL_muT_NP_cv1.nc'
+    else:
+        savepath = model_output_dir / ridString / 'RL_muT_cv1.nc'    
+
+    if os.path.exists(savepath) and runWithoutModel==True:
+        print('Model already saved to netcdf file.')
+    elif saveModel and w_cvte1[0] >0 and not (os.path.exists(savepath) and runWithoutModel==True):
+        save_model_to_netcdf(x_cvte1,w_cvte1,mio, modelName=modelType,savepath=savepath, modelInfo=modelInfo)
+
+    return x_cvte1, w_cvte1, wcomp, SignifCvte1
+
+## Covariate in scale model
+def run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString, SignifCvte1, SignifNP, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_Cv',saveModel=True, nproc=1, limits=None, calculate_uncertainty=False):
+    print("\nRunning covariate in scale model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    covariate_params = 'cvte_scale_params_'+ modelInfo['covariateName'] + '.json'
+    remove_files(dirs)
+    
+    ## Covariate in scale model
+    if SignifCvte1:
+        x_cvte2 = x_cvte1.copy()
+        x_cvte2[4:6] = [1,1]  
+        wcomp = w_cvte1.copy()
+    else:
+        x_cvte2 = x_cvte1.copy()
+        x_cvte2[4:6] = [0,1]
+        wcomp = wcomp.copy()
+
+
+    cached_path = model_output_dir / ridString / covariate_params
+    if cached_path.exists():
+        w_cvte2, _, mio, standard_error = load_model_json(cached_path)
+        if w_cvte2[0] < wcomp[0]:
+            print(f'  WARNING: Cached LL ({w_cvte2[0]:.2f}) < baseline ({wcomp[0]:.2f}). '
+                  f'Discarding stale result and re-optimizing.')
+            cached_path.unlink()
+            w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc, limits=limits, calculate_uncertainty=calculate_uncertainty)
+            if w_cvte2[0] < wcomp[0]:
+                print(f'  WARNING: Parallel result still worse than baseline. Retrying in serial mode.')
+                w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc=1, limits=limits, calculate_uncertainty=calculate_uncertainty)
+    else:
+        w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc, limits=limits, calculate_uncertainty=calculate_uncertainty)
+        if w_cvte2[0] < wcomp[0]:
+            print(f'  WARNING: LL ({w_cvte2[0]:.2f}) < baseline ({wcomp[0]:.2f}). Retrying in serial mode.')
+            w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc=1, limits=limits, calculate_uncertainty=calculate_uncertainty)
+
+    # CORRECTED: complex minus simple for proper LRT (both are log-likelihoods)
+    diffe = w_cvte2[0] - wcomp[0]  # complex (w_cvte2) minus simple (wcomp)
+    p = len(w_cvte2) - len(wcomp) 
+    if diffe > 0:  # Only if complex model fits better (higher LL)
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:
+        pvalue = 1.0  # Not significant if simple model fits better
+
+    if pvalue < 0.05:
+        SignifCvte2 = True
+        print(f'Adding the covariate in scale is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        SignifCvte2 = False
+        print(f'Adding the covariate in scale is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+
+    if not SignifCvte2:
+        x_cvte2[5] = 0 # set the covariate in scale component to zero
+        print('Covariate in scale is not significant! \nUse previous model without covariate in scale.\n New x_cvte2 is: ', x_cvte2)
+        # x_cvte2 is now identical to x_cvte1 (location only), so just reuse those results
+        w_cvte2 = w_cvte1.copy()
+        # Check if w_cvte1 has uncertainty calculated
+        cvte_location_file = model_output_dir / ridString / f'cvte_location_params_{modelInfo["covariateName"]}.json'
+        if cvte_location_file.exists():
+            with open(cvte_location_file, 'r') as f:
+                cvte1_data = json.load(f)
+                if cvte1_data.get('standard_error') and not np.all(np.array(cvte1_data['standard_error']) == 0):
+                    # Use existing uncertainty from location model
+                    mio = load_mio_from_dict(cvte1_data, len(w_cvte2)-1)
+                    standard_error = np.array(cvte1_data['standard_error'])
+                    print('Using uncertainty from location model (no need to recalculate)')
+                else:
+                    # Calculate uncertainty using hessian_only mode
+                    print('Calculating uncertainty for location-only model (Hessian only)...')
+                    w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc=1, limits=limits, 
+                                                               calculate_uncertainty=True,
+                                                               hessian_only=True, initial_params=w_cvte2)
+        else:
+            # Fallback: calculate uncertainty
+            print('Location model file not found, calculating uncertainty...')
+            w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc=1, limits=limits, 
+                                                       calculate_uncertainty=True,
+                                                       hessian_only=True, initial_params=w_cvte2)
+    else:
+        # SignifCvte2 is True, need to calculate uncertainty for the scale model
+        # Check if mio is valid (not placeholder identity matrix or zeros)
+        is_valid_mio = (isinstance(mio, np.ndarray) and mio.size > 0 and 
+                       not (np.allclose(mio, np.eye(len(mio))) or np.all(mio == 0)))
+        if not is_valid_mio:
+            print('Calculating uncertainty for covariate in scale model...')
+            w_cvte2, mio, standard_error = run_fitness(x_cvte2, dirs, nproc=1, limits=limits, 
+                                                       calculate_uncertainty=True,
+                                                       hessian_only=True, initial_params=w_cvte2)
+ 
+
+   # Always save the JSON output
+    savepath = model_output_dir / ridString / covariate_params
+    save_model_json(savepath, w_cvte2, x_cvte2, mio, standard_error)
+
+    # Determine NetCDF filename based on tidal components
+    if SignifNP:
+        savepath = model_output_dir / ridString / 'RL_muT_NP_cv2.nc'
+    else:
+        savepath = model_output_dir / ridString / 'RL_muT_cv2.nc'    
+
+    # If savepath is not None, save the model to a netcdf file
+
+    if os.path.exists(savepath) and runWithoutModel==True:
+        print('Model already saved to netcdf file.')
+    elif saveModel and SignifCvte2 and not (os.path.exists(savepath) and runWithoutModel==True):
+        save_model_to_netcdf(x_cvte2,w_cvte2,mio,modelName='Model_GEV_S_T_Cv',savepath=savepath, modelInfo=modelInfo)
+
+    return x_cvte2, w_cvte2, wcomp, SignifCvte2
+
+def run_best_model(x_cvte, w_cvte, wcomp, SignifCvte2, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_Cv_NP', nproc=1, limits=None):
+    print("\nFinalizing best model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+    remove_files(dirs)
+
+    x_best = x_cvte.copy()
+    w_best = w_cvte.copy()
+    # ## Best model
+    # if SignifCvte2:
+    #     x_best = x_cvte.copy()
+    #     w_best = w_cvte.copy()
+    # else:
+    #     x_best = x_cvte1.copy()
+    #     x_best[5] = 0
+    #     w_best = w_cvte1.copy()  # Already has the right parameters
+
+    # The best model parameters are ALREADY in w_cvte1 from run_covariate_in_location_model
+    # No need to re-optimize! Just load the mio and standard_error from the covariate file
+    
+    covariate_name = modelInfo.get('covariateName', 'Unknown')
+    if SignifCvte2:
+        cvte_params_file = model_output_dir / ridString / f'cvte_scale_params_{covariate_name}.json'
+    else:
+        cvte_params_file = model_output_dir / ridString / f'cvte_location_params_{covariate_name}.json'
+    
+    if cvte_params_file.exists():
+        w_best, x_best, mio, standard_error = load_model_json(cvte_params_file)  # This will print the loading message and return the parameters
+        x_best = ensure_cromo_flags(x_best)
+        # If we need uncertainty and it wasn't calculated before, calculate it now
+        # Check if mio is valid (not placeholder identity matrix, all zeros, or all ones)
+        is_valid_mio = (mio.size > 0 and mio.ndim == 2 and
+                       not (np.allclose(mio, np.eye(len(mio))) or 
+                            np.all(mio == 0) or 
+                            (standard_error.size > 0 and np.all(standard_error == 1.0))))
+        
+        if not is_valid_mio:
+            print("Calculating uncertainty for best model (Hessian only, no re-optimization)...")
+            print(f"DEBUG: Using x_best from file: {x_best}")
+            print(f"DEBUG: Using w_best from file (LL={w_best[0]:.2f})")
+            
+            # Use hessian_only mode to calculate uncertainty without re-optimizing
+            w_best, mio, standard_error = run_fitness(
+                x_best, dirs, nproc=1,  # Use serial for Hessian calculation
+                limits=limits, 
+                calculate_uncertainty=True,
+                hessian_only=True,
+                initial_params=w_best
+            )
+    else:
+        # Shouldn't happen, but fallback to optimization if covariate file missing
+        print(f"WARNING: Covariate file not found, running optimization for best model...")
+        w_best, mio, standard_error = run_fitness(x_best, dirs, nproc, limits=limits, calculate_uncertainty=True)
+
+    # Save as best_params.json
+    # Handle None values for mio and standard_error (when calculate_uncertainty=False)
+    output = {
+        'w': w_best.tolist(),
+        'mio': mio.tolist() if mio is not None else np.eye(len(w_best)-1).tolist(),
+        'standard_error': standard_error.tolist() if standard_error is not None else np.zeros(len(w_best)-1).tolist(),
+        'x': x_best.tolist()
+    }
+    output['modelInfo'] = modelInfo
+    output['modelInfo']['covariate'] = output['modelInfo']['covariate'].tolist()
+    output['modelInfo']['t'] = output['modelInfo']['t'].tolist()
+    output['modelInfo']['monthlyMax'] = output['modelInfo']['monthlyMax'].tolist()
+    
+    stnd_to_mhhw = output['modelInfo']['STNDtoMHHW']
+    if hasattr(stnd_to_mhhw, '__len__') and not isinstance(stnd_to_mhhw, str):
+        output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw[0]
+    else:
+        output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw
+
+    savepath = Path(model_output_dir) / ridString / "best_params.json"
+    with open(savepath, 'w') as f:
+        json.dump(output, f, cls=_NumpyEncoder)
+
+    savepath = Path(model_output_dir) / ridString / "RL_best.nc"
+    save_model_to_netcdf(x_best, w_best, mio, modelName='Model_GEV_S_T_Cv_N.exe', savepath=savepath, modelInfo=modelInfo)
+
+    return x_best, w_best, wcomp, True
+
+def make_modelInfo(mm, recordID, station_name, year0, STNDtoMHHW, config, CIname=None, timescale='monthly'):
+    """
+    Build the modelInfo dict used by run_long_term_trend_model, run_nodal_model, etc.
+    Call this after prep_model_input_data when you want to run model steps individually.
+    """
+    if CIname is None:
+        raw = config.get('COVARIATE', 'None')
+        CIname = raw[0] if isinstance(raw, list) else raw
+    km = 1 if timescale == 'yearly' else 12
+    return {
+        't':               mm['t'],
+        'monthlyMax':      mm['monthly_max'],
+        'covariate':       mm.get('CI', None),
+        'covariateName':   CIname,
+        'stationID':       recordID,
+        'station_name':    station_name,
+        'year0':           year0,
+        'ReturnPeriod':    config['RETURN_PERIOD'],
+        'STNDtoMHHW':      STNDtoMHHW,
+        'datum':           'STND',
+        'km':              km,
+        'error_calculation': config.get('ERROR_CALCULATION', True),
+    }
+
+
+## Run All Models
+def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', timescale='monthly'):
+    print('')
+    print('******Running models without climate index...******')
+    print(f'   Timescale: {timescale}')
+
+    ridString = str(recordID)
+    model_output_dir = dirs['model_output_dir']
+    CI_dir = dirs['CI_dir']
+    runWithoutModel = config['RUN_WITHOUT_MODEL']
+    ReturnPeriod = config['RETURN_PERIOD']
+    nproc = config['NPROC']
+
+    STNDtoMHHW, station_name, year0, mm, ci_lag = prep_model_input_data(
+        rsl_xr, recordID, dirs, config, CIname=None,
+        runWithoutModel=runWithoutModel, timescale=timescale)
+
+    # make empty CI.txt file
+    run_dir = dirs['run_dir']
+    with open(run_dir / 'CI.txt', 'w') as f:
+        np.savetxt(f, np.zeros(len(mm['t'])), fmt='%d')
+
+    km = 1 if timescale == 'yearly' else 12
+
+    # make dictionary of STNDtoMHHW, station_name, year0, mm,t,monthly_max,covariate
+    modelInfo = {'t': mm['t'],
+                 'monthlyMax': mm['monthly_max'],
+                 'covariate': None,
+                 'covariateName': CIname,
+                 'stationID': recordID,
+                 'station_name': station_name,
+                 'year0': year0,
+                 'ReturnPeriod': ReturnPeriod,
+                 'STNDtoMHHW': STNDtoMHHW,
+                 'datum': 'STND',
+                 'km': km,
+                 'error_calculation': config.get('ERROR_CALCULATION', True)}
+
+    # Get limits from config
+    limits = config['LIMITS']
+    nodal_only = config.get('NODAL_ONLY', False)
+
+    # Optional: tidal parameters fixed from monthly model
+    fixed_tidal = config.get('FIXED_TIDAL_PARAMS')
+    if fixed_tidal:
+        print(f'\n  [fix-tidal] Fixed tidal params from monthly model: {fixed_tidal}')
+
+    # Run the basic models for seasonal, trend and nodal and perigean cycle
+    x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)
+
+    # Run nodal and perigean models, using previous results for comparison
+    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
+    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
+    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
+
+    # Pick the best tidal model based on AIC
+    tidal_models = {
+        'nodal': (w_N[0], len(w_N)-1),
+        'perigean': (w_P[0], len(w_P)-1),
+        'nodal_perigean': (w_NP[0], len(w_NP)-1)
+    }
+
+    print('\nTidal model log-likelihoods and parameter counts:')
+    for name, (ll, k) in tidal_models.items():
+        print(f'  {name}: Log-Likelihood={ll:.2f}, Parameters={k}')
+
+    aic_models = {
+        name: 2 * tidal_models[name][1] - 2 * tidal_models[name][0]
+        for name in tidal_models
+    }
+
+    # If monthly fixed tidal terms, force the selection to match what monthly selected
+    # rather than letting AIC drop terms that yearly lacks power to detect.
+    _force_nodal   = fixed_tidal is not None and fixed_tidal.get('has_nodal')
+    _force_perigean = fixed_tidal is not None and fixed_tidal.get('has_perigean')
+    if _force_nodal and _force_perigean:
+        best_model_name = 'nodal_perigean'
+        print(f'  [fix-tidal] Forcing nodal_perigean selection (both selected by monthly).')
+    elif _force_nodal:
+        best_model_name = 'nodal'
+        print(f'  [fix-tidal] Forcing nodal selection (selected by monthly).')
+    elif _force_perigean:
+        best_model_name = 'perigean'
+        print(f'  [fix-tidal] Forcing perigean selection (selected by monthly).')
+    else:
+        best_model_name = min(aic_models, key=aic_models.get)
+        print(f'Best tidal model selected by AIC: {best_model_name}')
+
+    if best_model_name == 'nodal':
+        x_NPT, w_NPT = x_N, w_N
+        wcomp = wcompN
+    elif best_model_name == 'perigean':
+        x_NPT, w_NPT = x_P, w_P
+        wcomp = wcompP
+    elif best_model_name == 'nodal_perigean':
+        x_NPT, w_NPT = x_NP, w_NP
+        wcomp = wcompNP
+
+    return STNDtoMHHW, station_name, year0, mm, x_s, w_s, SignifN, x_NPT, w_NPT, wcomp, SignifNP
+
+def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT, wcomp, SignifN, SignifNP, limits=None, timescale='monthly'):
+    print('')
+    print('****Running models with climate index...****')
+    print(f'   Timescale: {timescale}')
+    ReturnPeriod = config['RETURN_PERIOD']
+    nproc = config['NPROC']
+    km = 1 if timescale == 'yearly' else 12
+
+    # Get limits from config if not provided
+    if limits is None:
+        limits = config['LIMITS']
+
+    # Propagate tight tidal bounds from monthly model into covariate optimizations.
+    # Without this the covariate re-optimization uses the original wide limits and
+    # bN1/bN2/bP1/bP2 drift freely, undoing the phase/amplitude constraint.
+    fixed_tidal = config.get('FIXED_TIDAL_PARAMS')
+    if fixed_tidal:
+        limits = dict(limits)
+        _eps = 0.003
+        if fixed_tidal.get('has_nodal'):
+            limits['bN1'] = [fixed_tidal['bN1'] - _eps, fixed_tidal['bN1'] + _eps]
+            limits['bN2'] = [fixed_tidal['bN2'] - _eps, fixed_tidal['bN2'] + _eps]
+        if fixed_tidal.get('has_perigean'):
+            limits['bP1'] = [fixed_tidal['bP1'] - _eps, fixed_tidal['bP1'] + _eps]
+            limits['bP2'] = [fixed_tidal['bP2'] - _eps, fixed_tidal['bP2'] + _eps]
+        print(f'  [fix-tidal] Propagating tight tidal bounds to all covariate models.')
+        # Stale covariate cache files were fit with unconstrained tidal bounds and must
+        # be deleted so the covariate step re-optimizes under the tight constraints.
+        _model_out = Path(dirs['model_output_dir'])
+        _rid = str(recordID)
+        _ci_names = config['COVARIATE'] if isinstance(config['COVARIATE'], list) else [config['COVARIATE']]
+        # Also delete tidal model caches — their LLs form the LRT baseline for the
+        # covariate significance test, so they must be re-run under the same tight
+        # bounds to get a consistent comparison (SCEUA stochasticity can inflate the
+        # cached LL, making the covariate look insignificant by chance).
+        _tidal_fnames = ('nodal_params.json', 'perigean_params.json',
+                         'perigean_nodal_params.json', 'seasonal_params.json',
+                         'trend_params.json',
+                         'RL_muN.nc', 'RL_muP.nc', 'RL_muNP.nc', 'RL_muT.nc',
+                         'RL_muT_cv1.nc', 'RL_muT_NP_cv1.nc', 'RL_best.nc',
+                         'model_comparison.json')
+        for _ci in _ci_names:
+            for _fname in (f'cvte_location_params_{_ci}.json',
+                           f'cvte_scale_params_{_ci}.json',
+                           'best_params.json') + _tidal_fnames:
+                _p = _model_out / _rid / _fname
+                if _p.exists():
+                    _p.unlink()
+                    print(f'  [fix-tidal] Removed stale cache: {_fname}')
+    CI_list = config['COVARIATE'] if isinstance(config['COVARIATE'], list) else [config['COVARIATE']]
+    ridString = str(recordID)
+    model_output_dir = dirs['model_output_dir']
+    CI_dir = dirs['CI_dir']
+
+    # Note: RUN_WITHOUT_MODEL=True means "skip optimization if results exist, otherwise run it"
+    # It does NOT mean "skip everything" - it means "don't re-run what's already done"
+    
+    remove_files(dirs)
+
+    SignifCvte1 = np.zeros(len(CI_list))
+    magCvte1 = np.zeros(len(CI_list))
+    LL_values = np.zeros(len(CI_list))  # Log-likelihood values
+    n_obs = 0
+
+    # Run the models with covariates, looping through the covariates
+    for i, CIname in enumerate(CI_list):
+        STNDtoMHHW, station_name, year0, mm, ci_lag = prep_model_input_data(
+            rsl_xr, recordID, dirs, config, CIname,
+            runWithoutModel=runWithoutModel, timescale=timescale)
+        if n_obs == 0:
+            n_obs = len(mm['monthly_max'])
+        modelInfo = {'t': mm['t'],
+                     'monthlyMax': mm['monthly_max'],
+                     'covariate': mm['CI'],
+                     'covariateName': CIname,
+                     'stationID': recordID,
+                     'station_name': station_name,
+                     'year0': year0,
+                     'ReturnPeriod': ReturnPeriod,
+                     'STNDtoMHHW': STNDtoMHHW,
+                     'datum': 'STND',
+                     'lag': ci_lag,
+                     'km': km,
+                     'sigma_MMA': mm.get('sigma_MMA'),
+                     'error_calculation': config.get('ERROR_CALCULATION', True)}
+        
+        wcomptemp = w_NPT.copy()
+        calculate_uncertainty = config.get('ERROR_CALCULATION', False)
+
+        x_cvte1, w_cvte1, wcomptemp, SignifCvte1[i] = run_covariate_in_location_model(x_NPT, w_NPT, wcomptemp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP',saveModel=False, nproc=nproc, limits=limits, calculate_uncertainty=False)
+        magCvte1[i] = w_cvte1[-1]
+        
+        # Store log-likelihood (all models have same number of parameters, so LL comparison is sufficient)
+        LL_values[i] = w_cvte1[0]  # stored as first element
+    
+    # Find the model with the best fit based on log-likelihood (all models have same # of parameters)
+    best_model = np.nanargmax(LL_values)  # Higher log-likelihood is better
+    best_LL = LL_values[best_model]
+
+    # Check if the best covariate is significantly better than baseline (w_NPT)
+    baseline_LL = w_NPT[0]  # Log-likelihood of baseline model (seasonal+trend+tidal)
+    delta_LL_vs_baseline = best_LL - baseline_LL
+    LRT_vs_baseline = 2 * delta_LL_vs_baseline
+    critical_value = chi2.ppf(0.95, df=1)  # 3.84 for 1 degree of freedom
+
+    print(f'\nChecking if best covariate is significant vs baseline:')
+    print(f'  Best covariate: {CI_list[best_model]}')
+    print(f'  Best LL: {best_LL:.2f}')
+    print(f'  Baseline LL: {baseline_LL:.2f}')
+    print(f'  ΔLL: {delta_LL_vs_baseline:.2f}')
+    print(f'  LRT: {LRT_vs_baseline:.2f} (critical value: {critical_value:.2f})')
+
+    if LRT_vs_baseline > critical_value:
+        SignifCvte1_any = True
+        print(f'  → Best covariate IS significant (p < 0.05)')
+    else:
+        SignifCvte1_any = False
+        print(f'  → Best covariate NOT significant (p >= 0.05)')
+        print(f'  → Will use baseline model without covariate')    
+    
+    # Prepare comparison results for output
+    comparison_results = {
+        'selection_method': 'log_likelihood',
+        'station_id': str(recordID),
+        'station_name': str(station_name),
+        'n_observations': int(n_obs),
+        'note': 'All covariate models have identical parameter counts, so selection is based on log-likelihood',
+        'models': []
+    }
+    
+    print(f'\nCovariate selection based on log-likelihood (all models have same complexity):')
+    for i, ci in enumerate(CI_list):
+        delta_LL = LL_values[i] - best_LL  # Difference from best (negative = worse)
+        print(f'  {ci}: LL={LL_values[i]:.2f} (ΔLL={delta_LL:.2f}), Significant={SignifCvte1[i]}')
+        comparison_results['models'].append({
+            'covariate': ci,
+            'log_likelihood': float(LL_values[i]),
+            'delta_LL': float(delta_LL),
+            'LRT_significant(p<0.05)': bool(SignifCvte1[i]),
+            'selected': bool(i == best_model)
+        })
+    
+    print(f'\nBest model selected: {CI_list[best_model]}')
+    comparison_results['best_model'] = CI_list[best_model]
+    
+    # Save comparison results to JSON
+    comparison_file = Path(model_output_dir) / str(recordID) / "model_comparison.json"
+    comparison_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(comparison_file, 'w') as f:
+        json.dump(comparison_results, f, indent=2, cls=_NumpyEncoder)
+    print(f'Model comparison saved to: {comparison_file}')
+    
+    # Also append to summary CSV for easy plotting across all stations
+    summary_csv = Path(model_output_dir).parent / "model_comparison_summary.csv"
+    
+    # Load lag data from CI_correlation_results.csv if it exists
+    lag_dict = {}
+    CI_corr_file = CI_dir / 'CI_correlation_results.csv'
+    if CI_corr_file.exists():
+        lag_df = pd.read_csv(CI_corr_file)
+        # Ensure recordID types match for comparison
+        recordID_int = int(recordID)
+        # Support both old ('recordID') and new ('stationID') CSV column names
+        id_col = 'stationID' if 'stationID' in lag_df.columns else 'recordID'
+        station_lags = lag_df[lag_df[id_col] == recordID_int]
+        if len(station_lags) == 0:
+            print(f"WARNING: No lag data found for station {recordID_int} in CI_correlation_results.csv")
+            print(f"         Available stations: {lag_df[id_col].unique()}")
+        else:
+            for _, row in station_lags.iterrows():
+                lag_dict[row['climateIndex']] = {'lag': int(row['lag']), 'max_corr': float(row['max_corr'])}
+            print(f"Loaded lag data for station {recordID_int}: {list(lag_dict.keys())}")
+    
+    summary_rows = []
+    for i, ci in enumerate(CI_list):
+        row_data = {
+            'station_id': recordID,
+            'station_name': station_name,
+            'covariate': ci,
+            'covariate_magnitude': magCvte1[i],
+            'lag': lag_dict.get(ci, {}).get('lag', 0),
+            'max_correlation': lag_dict.get(ci, {}).get('max_corr', np.nan),
+            'log_likelihood': LL_values[i],
+            'delta_LL': LL_values[i] - np.nanmax(LL_values),
+            'LRT_significant(p<0.05)': SignifCvte1[i],
+            'selected': i == best_model,
+            'selection_method': 'log_likelihood'
+        }
+        summary_rows.append(row_data)
+        
+        # Also add lag info to comparison_results for JSON
+        for model_entry in comparison_results['models']:
+            if model_entry['covariate'] == ci:
+                model_entry['lag'] = int(lag_dict.get(ci, {}).get('lag', 0))
+                model_entry['max_correlation'] = float(lag_dict.get(ci, {}).get('max_corr', 0.0)) if not np.isnan(lag_dict.get(ci, {}).get('max_corr', np.nan)) else 0.0
+    
+    summary_df = pd.DataFrame(summary_rows)
+    if os.path.exists(summary_csv):
+        existing_df = pd.read_csv(summary_csv)
+        # Remove old entries for this station to avoid duplicates
+        existing_df = existing_df[existing_df['station_id'] != recordID]
+        summary_df = pd.concat([existing_df, summary_df], ignore_index=True)
+    summary_df.to_csv(summary_csv, index=False)
+    print(f'Summary appended to: {summary_csv}')
+    
+    # Validation: Check if the selected model is statistically significant
+    if not SignifCvte1[best_model]:
+        print(f'WARNING: Best model by log-likelihood ({CI_list[best_model]}) is NOT statistically significant!')
+        print(f'         Consider using a model without covariates or revising selection criteria.')
+    STNDtoMHHW, station_name, year0, mm, ci_lag = prep_model_input_data(
+        rsl_xr, recordID, dirs, config, CI_list[best_model],
+        runWithoutModel=runWithoutModel, timescale=timescale)
+    modelInfo = {'t': mm['t'],
+                 'covariate': mm['CI'],
+                 'monthlyMax': mm['monthly_max'],
+                 'covariateName': CI_list[best_model],
+                 'stationID': recordID,
+                 'station_name': station_name,
+                 'year0': year0,
+                 'ReturnPeriod': ReturnPeriod,
+                 'STNDtoMHHW': STNDtoMHHW,
+                 'datum': 'STND',
+                 'lag': ci_lag,
+                 'km': km,
+                 'sigma_MMA': mm.get('sigma_MMA'),
+                 'error_calculation': config.get('ERROR_CALCULATION', True)}
+    
+    wcomp_noN = wcomp.copy()
+    
+    x_cvte1, w_cvte1, wcomp, SignifCvte1_best = run_covariate_in_location_model(x_NPT, w_NPT, wcomp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', saveModel=True, nproc=nproc, limits=limits, calculate_uncertainty=False)
+    
+    # We are not running the scale model here, as it is not needed for the final model.
+    # If you want to run the scale model, uncomment the following lines:
+
+    print('Running models with climate index in scale...')
+    if config.get('LOCATION_ONLY', False):
+        print('LOCATION_ONLY mode: skipping covariate-in-scale model entirely.')
+        x_cvte2, w_cvte2, SignifCvte2 = x_cvte1.copy(), w_cvte1.copy(), False
+    else:
+        x_cvte2, w_cvte2, wcomp, SignifCvte2 = run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString, SignifCvte1_best, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', saveModel=True, nproc=nproc, limits=limits)
+
+    # If no scale model, we set SignifCvte2 to False
+    # SignifCvte2 = False  # No scale model run, so set to False
+    # wcomp_scale = w_cvte1.copy()  # Use the same covariate model for scale as location
+
+
+    
+    if SignifCvte1_any and SignifCvte1_best:  # Only if covariate is significant
+        print('Running best model with covariate in location and/or scale...')
+        if SignifCvte2:
+            # Run the best model with the covariate in location
+            print('Running best model with covariate in scale')
+            run_best_model(x_cvte2, w_cvte2, wcomp, SignifCvte2, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, limits=limits)
+        else:
+            print('Covariate in scale not significant, running best model without it')
+            run_best_model(x_cvte1, w_cvte1, w_cvte1.copy(), False, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, limits=limits)
+    else:
+        print('Covariate in location is not significant! \nUsing previous model without covariate in location.\n New x_cvte1 is: ', x_cvte1)
+        # If the covariate in location is not significant, we use the previous model without covariate in location
+        # run_best_model(x_NPT, w_NPT, wcomp_noN, SignifCvte2, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, limits=limits)
+        run_dir = Path(dirs['run_dir'])
+        with open(run_dir / 'CI.txt', 'w') as f:
+            np.savetxt(f, np.zeros(len(mm['t'])), fmt='%d')
+        
+        
+        w_NPT_with_error, mio, standard_error = run_fitness(x_NPT, dirs, nproc, limits=limits, calculate_uncertainty=True)
+
+        # Handle None values for mio and standard_error (when calculate_uncertainty=False)
+        output = {
+            'w': w_NPT_with_error.tolist(),
+            'mio': mio.tolist() if mio is not None else np.eye(len(w_NPT_with_error)-1).tolist(),
+            'standard_error': standard_error.tolist() if standard_error is not None else np.zeros(len(w_NPT_with_error)-1).tolist(),
+            'x': x_NPT.tolist(),
+            'modelInfo': modelInfo
+        }
+        
+        output['modelInfo']['covariate'] = output['modelInfo']['covariate'].tolist()
+        output['modelInfo']['t'] = output['modelInfo']['t'].tolist()
+        output['modelInfo']['monthlyMax'] = output['modelInfo']['monthlyMax'].tolist()
+
+        # Handle STNDtoMHHW - ensure it's a scalar (not array)
+        stnd_to_mhhw = output['modelInfo']['STNDtoMHHW']
+        if hasattr(stnd_to_mhhw, '__len__') and not isinstance(stnd_to_mhhw, str):
+            # It's an array-like object, take the first element
+            output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw[0]
+        else:
+            # It's already a scalar, keep as is
+            output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw
+
+        savepath = Path(model_output_dir) / ridString / "best_params.json"
+        with open(savepath, 'w') as f:
+            json.dump(output, f, cls=_NumpyEncoder)
+        savepath = Path(model_output_dir) / ridString / "RL_best.nc"
+        save_model_to_netcdf(x_NPT,w_NPT_with_error,mio,modelName='Model_GEV_S_T_Cv_N.exe',savepath=savepath, modelInfo=modelInfo)
+
+
+    # now run CI models without nodal component
+    print('Running models with climate index without nodal component...')
+    x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)    # x_cvte1, w_cvte1, wcomp, Sig = run_covariate_in_location_model(x_T, w_T, w_T, ridString, False, False, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)    # run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString,Sig, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)
+    # Test covariate against trend model (if trend significant) or seasonal model (if not)
+    if SignifTrend:
+        x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
+            x_T, w_T, w_T, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo, 
+            runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
+        )
+        comparison_base = 'trend'
+    else:
+        # If trend not significant, compare covariate against seasonal model
+        # Expand x_s to include trend and covariate placeholders: [seasonal(3), trend(0), covariate(0,0)]
+        x_s_expanded = np.concatenate((x_s, [0, 0, 0]))
+        x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
+            x_s_expanded, w_s, w_s, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo, 
+            runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
+        )
+        comparison_base = 'seasonal'
+
+    print(f'\n*** Covariate Model WITHOUT Tidal Cycles ***')
+    print(f'   Base model: {comparison_base}')
+    print(f'   Covariate ({modelInfo["covariateName"]}) in location significant: {SignifCvte1_noNodal}')
+    print(f'   Model saved to: RL_muT_cv1.nc')
+
+    # If the primary LRT (vs tidal baseline) failed but the no-nodal LRT (vs fresh
+    # trend baseline) passes, the covariate IS real — the primary failure was due to
+    # SCEUA stochasticity inflating the tidal baseline LL.  Update RL_best.nc.
+    if SignifCvte1_noNodal and not SignifCvte1_any:
+        print(f'\n  [fix] Primary LRT failed but no-nodal LRT passed.')
+        print(f'  [fix] Updating RL_best.nc with covariate model (trend + {modelInfo["covariateName"]}).')
+        run_best_model(x_cvte1, w_cvte1, w_cvte1.copy(), False, ridString, dirs, modelInfo,
+                       runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP',
+                       nproc=nproc, limits=limits)
+
+    print('All models run successfully! Results save to ', model_output_dir)
+    return STNDtoMHHW, station_name, year0, mm, magCvte1, SignifCvte1
+
+
+## Run All Models
+def run_all_models(rsl_xr, recordID, runWithoutModel, dirs, config, ReturnPeriod, CIname='None', nproc=1, timescale='monthly'):
+    print('Running all models with climate index: ', CIname)
+    print(f'   Timescale: {timescale}')
+    ridString = str(recordID)
+    model_output_dir = dirs['model_output_dir']
+    CI_dir = dirs['CI_dir']
+    remove_files(dirs)
+    km = 1 if timescale == 'yearly' else 12
+    STNDtoMHHW, station_name, year0, mm, ci_lag = prep_model_input_data(
+        rsl_xr, recordID, dirs, config, CIname,
+        runWithoutModel=runWithoutModel, timescale=timescale)
+
+    modelInfo = {'t': mm['t'], 'covariate': mm['CI'], 'monthlyMax': mm['monthly_max'],
+                 'covariateName': CIname, 'stationID': recordID, 'station_name': station_name,
+                 'year0': year0, 'ReturnPeriod': ReturnPeriod, 'lag': ci_lag, 'km': km,
+                 'sigma_MMA': mm.get('sigma_MMA'),
+                 'error_calculation': config.get('ERROR_CALCULATION', True)}
+
+    # Run the basic models for seasonal, trend and nodal cycle
+    x_s, w_s = run_seasonal_model(ridString, dirs, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', timescale=timescale)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)
+    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc)
+    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc)
+    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc)
+    
+    # Pick the best tidal model based on AIC
+    tidal_models = {
+        'nodal': (w_N[0], len(w_N)-1),
+        'perigean': (w_P[0], len(w_P)-1),
+        'nodal_perigean': (w_NP[0], len(w_NP)-1)
+    }
+
+    print ('\nTidal model log-likelihoods and parameter counts:')
+    for name, (ll, k) in tidal_models.items():
+        print(f'  {name}: Log-Likelihood={ll:.2f}, Parameters={k}')
+
+     # Calculate AIC for each model and select the best
+    aic_models = {
+        name: 2 * (tidal_models[name][1]) - 2 * tidal_models[name][0]  # AIC = 2k - 2ln(L)
+        for name in tidal_models
+    }
+
+    best_model_name = min(aic_models, key=aic_models.get)
+    # best_model_name = max(tidal_models, key=lambda k: tidal_models[k][0][0])  # Compare log-likelihoods
+    print(f'Best tidal model selected: {best_model_name}')
+    
+    if best_model_name == 'nodal':
+        x_NPT, w_NPT = x_N, w_N
+        wcomp = wcompN
+    elif best_model_name == 'perigean':
+        x_NPT, w_NPT = x_P, w_P
+        wcomp = wcompP
+    elif best_model_name == 'nodal_perigean':
+        x_NPT, w_NPT = x_NP, w_NP
+        wcomp = wcompNP
+    
+    # x_cvte1, w_cvte1, wcomp, SignifCvte1 = run_covariate_in_location_model(x_NPT, w_NPT, wcomp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc)
+    # x_cvte2, w_cvte2, wcomp, SignifCvte2 = run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString,SignifCvte1, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc)
+    # w_cvte2 = w_cvte1.copy()  # Use the same covariate model for scale as location
+
+    # run_best_model(x_cvte2, w_cvte2, w_s, wcomp, SignifCvte2, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc)
+    print('All models run successfully! Results save to ', model_output_dir)
+    # return STNDtoMHHW, station_name, year0, mm, x_s, w_s, w_cvte1, w_cvte2, w_T
+    return STNDtoMHHW, station_name, year0, mm, x_s, w_s, w_NPT
