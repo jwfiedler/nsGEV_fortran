@@ -29,7 +29,7 @@ def upsert_correlation_results(CI_dir, new_df, timescale='monthly'):
     if csv_path.exists() and csv_path.stat().st_size > 0:
         try:
             existing = pd.read_csv(csv_path)
-            # Normalise column name in existing CSV to match new_df
+            # Normalize column name in existing CSV to match new_df
             existing_id_col = 'stationID' if 'stationID' in existing.columns else 'recordID'
             if existing_id_col != id_col:
                 existing = existing.rename(columns={existing_id_col: id_col})

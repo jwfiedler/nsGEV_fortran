@@ -8,5 +8,15 @@ version = "0.1.0"
 description = "Nonstationary GEV analysis with Fortran SCE-UA optimizer"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = ["numpy"]
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "matplotlib",
+    "seaborn",
+    "xarray",
+    "requests",
+    "plotly",
+    "python-dotenv",
+]
 
