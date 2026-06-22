@@ -56,7 +56,7 @@ elif host_machine.system() == 'windows'
 else  # linux
   platform_fort_args = []
   platform_c_args    = []
-  platform_link_args = ['-Wl,--whole-archive', '-Wl,--allow-multiple-definition']
+  platform_link_args = [] # ['-Wl,--whole-archive', '-Wl,--allow-multiple-definition']
 endif
 
 py.extension_module('_sceua',
