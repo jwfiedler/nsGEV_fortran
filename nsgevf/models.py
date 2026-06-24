@@ -1409,16 +1409,16 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     print(f'  Best covariate: {CI_list[best_model]}')
     print(f'  Best LL: {best_LL:.2f}')
     print(f'  Baseline LL: {baseline_LL:.2f}')
-    print(f'  ΔLL: {delta_LL_vs_baseline:.2f}')
+    print(f'  dLL: {delta_LL_vs_baseline:.2f}')
     print(f'  LRT: {LRT_vs_baseline:.2f} (critical value: {critical_value:.2f})')
 
     if LRT_vs_baseline > critical_value:
         SignifCvte1_any = True
-        print(f'  → Best covariate IS significant (p < 0.05)')
+        print(f'  => Best covariate IS significant (p < 0.05)')
     else:
         SignifCvte1_any = False
-        print(f'  → Best covariate NOT significant (p >= 0.05)')
-        print(f'  → Will use baseline model without covariate')    
+        print(f'  => Best covariate NOT significant (p >= 0.05)')
+        print(f'  => Will use baseline model without covariate')    
     
     # Prepare comparison results for output
     comparison_results = {
@@ -1433,7 +1433,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     print(f'\nCovariate selection based on log-likelihood (all models have same complexity):')
     for i, ci in enumerate(CI_list):
         delta_LL = LL_values[i] - best_LL  # Difference from best (negative = worse)
-        print(f'  {ci}: LL={LL_values[i]:.2f} (ΔLL={delta_LL:.2f}), Significant={SignifCvte1[i]}')
+        print(f'  {ci}: LL={LL_values[i]:.2f} (dLL={delta_LL:.2f}), Significant={SignifCvte1[i]}')
         comparison_results['models'].append({
             'covariate': ci,
             'log_likelihood': float(LL_values[i]),
