@@ -44,9 +44,9 @@ def get_correlation_lag_csv(rsl_hourly, climateIndex, CI_dir, config, x_NPT, w_N
     plot_data_list = []
     recordID = current_station
     if timescale == 'yearly':
-        mm, _, station_name, _ = get_yearly_max_time_series(recordID, rsl_hourly)
+        mm, _, station_name, _ = get_yearly_max_time_series(recordID, rsl_hourly, config)
     else:
-        mm, _, station_name, _ = get_monthly_max_time_series(recordID, rsl_hourly)
+        mm, _, station_name, _ = get_monthly_max_time_series(recordID, rsl_hourly, config)
     
     # create mm_mu, by removing the mu(t) component from mm
     # Define mu(t) using the parameters from x_NPT,w_NPT from run_noClimateIndex_models and the time array from mm
@@ -142,8 +142,9 @@ def get_correlation_lag_csv(rsl_hourly, climateIndex, CI_dir, config, x_NPT, w_N
     plt.savefig(plot_path, dpi=150, bbox_inches='tight')
     plt.close()
     print(f"   Saved combined correlation plot: {plot_path.relative_to(CI_dir.parent)}")
-    
-    return pd.read_csv(CI_dir / 'CI_correlation_results.csv')
+
+    _suffix = '_yearly' if timescale == 'yearly' else ''
+    return pd.read_csv(CI_dir / f'CI_correlation_results{_suffix}.csv')
 
 
 

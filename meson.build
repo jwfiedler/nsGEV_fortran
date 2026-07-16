@@ -36,6 +36,7 @@ py.install_sources(
     'nsgevf/models.py',
     'nsgevf/plotting.py',
     'nsgevf/runGEVsceua.py',
+    'nsgevf/analysis.py',
   ],
   subdir: 'nsgevf',
 )

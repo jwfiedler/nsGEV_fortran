@@ -3,11 +3,38 @@ correlation.py — Climate-index covariate retrieval, lag-correlation analysis,
                  and the CSV upsert helper.
 """
 
+import contextlib
+import fcntl
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from scipy.signal import detrend
 from scipy.stats import t as t_dist, linregress
+
+
+@contextlib.contextmanager
+def _locked_read(csv_path):
+    """
+    Shared (read) lock on a '.<name>.lock' file next to csv_path, matching the
+    exclusive lock batch_gev_analysis.py's compute_and_save_mma/_msla take
+    while rewriting the same CSV under parallel --jobs workers. Blocks only
+    while a writer holds the exclusive lock; concurrent readers don't block
+    each other. Best-effort: proceeds unlocked if the lock file can't be
+    created (e.g. read-only mount).
+    """
+    csv_path = Path(csv_path)
+    lock_path = csv_path.parent / f'.{csv_path.name}.lock'
+    try:
+        f = open(lock_path, 'w')
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(f, fcntl.LOCK_SH)
+        yield
+    finally:
+        fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +97,8 @@ def calculate_p_value(r, n):
 # Covariate retrieval
 # ---------------------------------------------------------------------------
 
-def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolate=True, period='M'):
+def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolate=True, period='M',
+                  monthly_ci_dir=None, min_corr=0.15):
     """
     Retrieve and (optionally) lag-shift a normalized climate index to align
     with the monthly- or yearly-maxima dates.
@@ -80,8 +108,8 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     t_monthly_max : array-like of datetime
         Dates corresponding to the maxima (monthly or yearly).
     CI_dir : Path
-        Directory containing ``climate_indices_norm.csv`` and
-        ``CI_correlation_results[_yearly].csv``.
+        Directory containing ``climate_indices_norm.csv`` (and, for the
+        monthly case, ``CI_correlation_results.csv``).
     CIname : str
         Column name of the climate index.
     recordID : int or None
@@ -92,8 +120,32 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
         calculations to preserve NaNs.
     period : str
         ``'M'`` for monthly alignment (default) or ``'Y'`` for yearly.
-        When ``'Y'``, the monthly CI series is first resampled to annual means
-        before alignment.
+        When ``'Y'``, the lag-shifted *monthly* series is resampled to
+        water-year (Oct-Sep) means — see ``monthly_ci_dir`` below.
+    monthly_ci_dir : Path or None
+        Only used when ``period == 'Y'``. Directory holding the *monthly*
+        model's ``CI_correlation_results.csv`` (typically
+        ``RUN_DIR_MONTHLY/covariates``, a different directory than ``CI_dir``
+        for a yearly run). When given, the lag is sourced from the monthly
+        correlation search — which has ~12x the observations to reliably
+        determine it — and applied to the raw monthly series *before*
+        resampling to water-year means. This preserves sub-annual lag
+        precision (empirically, most climate-index lags are well under a
+        year) that resampling to annual means first and then independently
+        searching whole-year shifts cannot represent. Mirrors
+        ``get_covariate_MMA``'s ``mma_sampling='yearly-avg'`` shift-then-average
+        pattern. When ``None``, falls back to the old behavior: an
+        independent lag search against ``CI_dir/CI_correlation_results_yearly.csv``,
+        resampled to calendar-year means before shifting by whole years.
+    min_corr : float
+        Minimum |correlation| (from the correlation-search CSV's ``max_corr``
+        column) required to trust the searched lag. Below this, ``lag`` is
+        forced to 0 rather than applying a weakly-supported shift — searching
+        many lags x several climate indices means some spurious "significant"
+        (by p-value) but practically weak peak will turn up by chance, and a
+        long lag built on such a peak is more likely noise than a real
+        teleconnection. Does not affect the covariate's inclusion/significance
+        in the GEV fit itself, only which lag gets applied if it is included.
 
     Returns
     -------
@@ -103,9 +155,13 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     CI_dir = Path(CI_dir)
     df = pd.read_csv(CI_dir / 'climate_indices_norm.csv', parse_dates=['time'])
 
+    # Which directory's correlation results supply the lag: for the yearly
+    # case with monthly_ci_dir given, always defer to the monthly search.
+    lag_source_dir = Path(monthly_ci_dir) if (period == 'Y' and monthly_ci_dir is not None) else CI_dir
+    lag_suffix = '_yearly' if (period == 'Y' and monthly_ci_dir is None) else ''
+
     if recordID is not None:
-        suffix = '_yearly' if period == 'Y' else ''
-        corr_csv = CI_dir / f'CI_correlation_results{suffix}.csv'
+        corr_csv = lag_source_dir / f'CI_correlation_results{lag_suffix}.csv'
         if not corr_csv.exists():
             print(f"INFO: No correlation results file found at {corr_csv}. Using lag=0.")
             lag = 0
@@ -123,7 +179,14 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
                 if len(lags) > 1:
                     print(f"WARNING: Multiple lag entries found for station {recordID_str} / '{CIname}'. "
                           f"Using the last one.")
-                lag = int(lags['lag'].values[-1])
+                row = lags.iloc[-1]
+                lag = int(row['lag'])
+                row_corr = row.get('max_corr')
+                if lag != 0 and row_corr is not None and abs(row_corr) < min_corr:
+                    print(f"   [min-corr] Lag={lag} for {CIname} at station {recordID_str} has weak "
+                          f"correlation ({row_corr:.3f} < {min_corr}) — using lag=0 instead of a "
+                          f"weakly-supported shift.")
+                    lag = 0
     else:
         lag = 0
 
@@ -136,11 +199,22 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
         t_dates = pd.to_datetime(t_monthly_max)
 
     if period == 'Y':
-        # Resample monthly CI to annual means, then shift by lag years
-        CI_df = CI_df.resample('YE').mean()
-        CI_df = CI_df.shift(lag)
-        CI_df.index = CI_df.index.to_period('Y')
-        t_periods = t_dates.to_period('Y')
+        if monthly_ci_dir is not None:
+            # Shift the raw MONTHLY series by the monthly-determined lag (in
+            # months) FIRST, then resample to water-year (Oct-Sep) means --
+            # preserves sub-annual lag precision; see monthly_ci_dir docstring.
+            CI_df = CI_df.shift(lag)
+            CI_df = CI_df.resample('YE-SEP').mean()
+            CI_df.index = CI_df.index.to_period('Y-SEP')
+            t_periods = t_dates.to_period('Y-SEP')
+        else:
+            # Old behavior: resample monthly CI to calendar-year means, then
+            # shift by lag years (lag here came from an independent
+            # annual-resolution search against CI_correlation_results_yearly.csv).
+            CI_df = CI_df.resample('YE').mean()
+            CI_df = CI_df.shift(lag)
+            CI_df.index = CI_df.index.to_period('Y')
+            t_periods = t_dates.to_period('Y')
     else:
         CI_df = CI_df.shift(lag)
         CI_df.index = CI_df.index.to_period('M')
@@ -173,8 +247,10 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
     CIname_raw = config['COVARIATE'] if config else 'MMA'
     CIname = CIname_raw[0] if isinstance(CIname_raw, list) else CIname_raw
 
-    df = pd.read_csv(CI_dir / (CIname + '.csv'), parse_dates=['time'],
-                     na_values=['""', '', 'NA', 'nan'])
+    csv_path = CI_dir / (CIname + '.csv')
+    with _locked_read(csv_path):
+        df = pd.read_csv(csv_path, parse_dates=['time'],
+                         na_values=['""', '', 'NA', 'nan'])
     df.set_index('time', inplace=True)
     CI_df = df[str(record_id)]
 
@@ -192,18 +268,29 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
         t_periods = t_dates.to_period('M')
         CI_df.index = CI_df.index.to_period('M')
 
+    # Capture genuine (non-null) coverage before reindexing/interpolation, so
+    # valid_mask reflects real observations only — not interior-gap-filled or
+    # forward-extrapolated values from pandas' .interpolate().
+    real_periods = CI_df.dropna().index
+
     all_dates = CI_df.index.union(t_periods)
     CI_df = CI_df.reindex(all_dates)
     CI_interp_df = CI_df.interpolate()
     covariate = CI_interp_df.reindex(t_periods).to_numpy()
+
+    # valid_mask marks months with genuine MMA coverage (real data, not
+    # interpolated/extrapolated) — callers can use this to avoid fitting a
+    # covariate model against fabricated data for months outside the hourly
+    # record's range.
+    valid_mask = t_periods.isin(real_periods)
 
     # Fill any remaining NaNs
     n_nans = np.isnan(covariate).sum()
     if n_nans > 0:
         print(f"[DEBUG] Filling {n_nans} NaNs in MMA covariate...")
         covariate = (pd.Series(covariate)
-                     .fillna(method='ffill')
-                     .fillna(method='bfill')
+                     .ffill()
+                     .bfill()
                      .fillna(0)
                      .to_numpy())
 
@@ -222,7 +309,7 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
 
     sigma_mma = covariate_detrended.std()
     covariate_normalized = (covariate_detrended - covariate_detrended.mean()) / sigma_mma
-    return covariate_normalized, sigma_mma
+    return covariate_normalized, sigma_mma, valid_mask
 
 
 # ---------------------------------------------------------------------------

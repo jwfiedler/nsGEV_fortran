@@ -308,9 +308,90 @@ def _get_station_sea_level(recordID, rsl_hourly):
     return sea_level_series, STNDtoMHHW, station_name
 
 
-def get_monthly_max_time_series(recordID, rsl_hourly):
+def load_premade_monthly_maxima(file_path):
+    """
+    Load a pre-made monthly maxima file, auto-detecting the NOAA CO-OPS export format.
+
+    Supports two formats:
+    - 'Extreme Water Levels' product: an arbitrary number of metadata header lines,
+      followed by a 'Year,Month,<value column>' CSV (Month as a 3-letter abbreviation,
+      e.g. 'Jan'), value in MHHW datum.
+    - Monthly 'Water Levels' datums product (e.g. 'CO-OPS_<id>_met.csv'), used as a
+      fallback when a station has no EWL product: a 'Date,Time (GMT),Highest,...'
+      CSV, value in whatever datum was selected at download time (STND for the
+      files used in this project).
+
+    Every row is stamped at the 15th of its month, 12:00, regardless of source
+    format — neither format carries the true day/hour of the observed maximum,
+    so this is a proxy used only for phasing the seasonal harmonics, not an
+    exact observation time.
+
+    Returns
+    -------
+    pd.DataFrame — columns 'date' (mid-month timestamp), 'sea_level', and
+    'datum' ('MHHW' or 'STND') so callers know whether a MHHW->STND conversion
+    is still needed.
+    """
+    file_path = Path(file_path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Pre-made monthly maxima file not found at {file_path}")
+
+    with open(file_path) as f:
+        lines = f.readlines()
+    header_idx = next((i for i, l in enumerate(lines) if l.strip().startswith('Year,Month')), None)
+
+    if header_idx is not None:
+        raw = pd.read_csv(file_path, skiprows=header_idx)
+        value_col = raw.columns[2]
+        year = raw['Year'].astype(int)
+        month = pd.to_datetime(raw['Month'].astype(str), format='%b').dt.month
+        df = raw.rename(columns={value_col: 'sea_level'})[['sea_level']].copy()
+        df['datum'] = 'MHHW'
+    elif lines and lines[0].strip().startswith('"Date"'):
+        raw = pd.read_csv(file_path)
+        raw_date = pd.to_datetime(raw['Date'], format='%Y/%m/%d')
+        year = raw_date.dt.year
+        month = raw_date.dt.month
+        df = raw.rename(columns={'Highest': 'sea_level'})[['sea_level']].copy()
+        df['datum'] = 'STND'
+    else:
+        raise ValueError(f"Unrecognized pre-made monthly maxima file format in {file_path}")
+
+    df['date'] = pd.to_datetime(dict(year=year, month=month, day=15, hour=12))
+    df['sea_level'] = pd.to_numeric(df['sea_level'], errors='coerce')
+    df = df.dropna(subset=['sea_level']).sort_values('date').reset_index(drop=True)
+    return df
+
+
+def _premade_maxima_path(recordID, config):
+    """
+    Return the pre-made monthly maxima CSV path for recordID if config requests
+    one and it exists, else None. Tries '{recordID}_EWL_MHHW.csv' first, then
+    falls back to 'CO-OPS_{recordID}_*.csv' (the monthly Water Levels datums
+    product, used when a station has no Extreme Water Levels product).
+    """
+    if not config:
+        return None
+    premade_dir = config.get('PREMADE_MONTHLY_MAXIMA_DIR')
+    if not premade_dir:
+        return None
+    premade_dir = Path(premade_dir)
+    ewl_path = premade_dir / f"{recordID}_EWL_MHHW.csv"
+    if ewl_path.exists():
+        return ewl_path
+    matches = sorted(premade_dir.glob(f"CO-OPS_{recordID}_*.csv"))
+    return matches[0] if matches else None
+
+
+def get_monthly_max_time_series(recordID, rsl_hourly, config=None):
     """
     Extract monthly-maxima time series and datum offset for a given station.
+
+    If ``config['PREMADE_MONTHLY_MAXIMA_DIR']`` is set and a matching
+    ``{recordID}_EWL_MHHW.csv`` file exists, the monthly maxima are taken from
+    that file (converted from MHHW to STND datum) instead of being resampled
+    from ``rsl_hourly``. Station name and the STND->MHHW offset are always
+    resolved from ``rsl_hourly``/NOAA regardless of the source used.
 
     Returns
     -------
@@ -319,6 +400,37 @@ def get_monthly_max_time_series(recordID, rsl_hourly):
     station_name : str
     year0 : int
     """
+    premade_path = _premade_maxima_path(recordID, config)
+    if premade_path is not None:
+        _, STNDtoMHHW, station_name = _get_station_sea_level(recordID, rsl_hourly)
+        print(f"   Using pre-made monthly maxima file: {premade_path}")
+
+        df = load_premade_monthly_maxima(premade_path)
+        df = df[(df['date'] >= '1950-01-01') & (df['date'] <= '2025-12-31')].reset_index(drop=True)
+
+        if df['datum'].iloc[0] == 'MHHW':
+            monthly_max = df['sea_level'].values + STNDtoMHHW  # MHHW -> STND
+        else:
+            monthly_max = df['sea_level'].values  # already STND
+        t_monthly_max = df['date'].values
+        t_year = df['date'].dt.year.values
+        t_yearDay = (df['date'].dt.dayofyear + 0.5).values  # mid-month, noon proxy
+        year0 = int(t_year[0])
+        t = (t_year - year0) + t_yearDay / 366
+
+        # Remove spuriously low monthly maxima
+        mean_mm = np.nanmean(monthly_max)
+        std_mm = np.nanstd(monthly_max)
+        mask = monthly_max >= (mean_mm - 3 * std_mm)
+        t, monthly_max, t_monthly_max = t[mask], monthly_max[mask], t_monthly_max[mask]
+
+        out = pd.DataFrame({'t': t, 'monthly_max': monthly_max, 't_monthly_max': t_monthly_max}).dropna()
+
+        print(f"   FINAL STNDtoMHHW value: {STNDtoMHHW:.4f} m")
+        print(f"   This will be used to convert from station datum to MHHW")
+
+        return out, STNDtoMHHW, station_name, year0
+
     station_dim = _detect_station_dim(rsl_hourly)
     is_single_station = station_dim is None or len(rsl_hourly[station_dim]) == 1
 
@@ -427,13 +539,18 @@ def get_monthly_max_time_series(recordID, rsl_hourly):
     return df, STNDtoMHHW, station_name, year0
 
 
-def get_yearly_max_time_series(recordID, rsl_hourly):
+def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     """
     Extract yearly-maxima time series and datum offset for a given station.
 
     Column names in the returned DataFrame are kept identical to
     ``get_monthly_max_time_series`` (``monthly_max``, ``t_monthly_max``) so
     that all downstream code works without modification.
+
+    If ``config['PREMADE_MONTHLY_MAXIMA_DIR']`` is set and a matching
+    ``{recordID}_EWL_MHHW.csv`` file exists, the yearly maxima are derived by
+    taking the max pre-made monthly value (converted MHHW->STND) within each
+    Oct-Sep water year, instead of resampling ``rsl_hourly`` directly.
 
     Returns
     -------
@@ -444,6 +561,38 @@ def get_yearly_max_time_series(recordID, rsl_hourly):
     year0 : int
     """
     sea_level_series, STNDtoMHHW, station_name = _get_station_sea_level(recordID, rsl_hourly)
+
+    premade_path = _premade_maxima_path(recordID, config)
+    if premade_path is not None:
+        print(f"   Using pre-made monthly maxima file: {premade_path}")
+
+        df = load_premade_monthly_maxima(premade_path)
+        df = df[(df['date'] >= '1949-10-01') & (df['date'] <= '2025-12-31')].reset_index(drop=True)
+        if df['datum'].iloc[0] == 'MHHW':
+            df['sea_level'] = df['sea_level'] + STNDtoMHHW  # MHHW -> STND
+        df['water_year'] = df['date'].dt.year + (df['date'].dt.month >= 10).astype(int)
+
+        idx = df.groupby('water_year')['sea_level'].idxmax()
+        yearly = df.loc[idx].sort_values('water_year').reset_index(drop=True)
+
+        yearly_max = yearly['sea_level'].values
+        t_yearly_max = yearly['date'].values
+        water_year = yearly['water_year'].values
+        year0 = int(water_year[0])
+        t = (water_year - year0).astype(float)
+
+        # Remove spuriously low yearly maxima
+        mean_ym = np.nanmean(yearly_max)
+        std_ym = np.nanstd(yearly_max)
+        mask = yearly_max >= (mean_ym - 3 * std_ym)
+        t, yearly_max, t_yearly_max = t[mask], yearly_max[mask], t_yearly_max[mask]
+
+        out = pd.DataFrame({'t': t, 'monthly_max': yearly_max, 't_monthly_max': t_yearly_max}).dropna()
+
+        print(f"   FINAL STNDtoMHHW value: {STNDtoMHHW:.4f} m")
+        print(f"   This will be used to convert from station datum to MHHW")
+
+        return out, STNDtoMHHW, station_name, year0
 
     # ---- Common processing ----
     sea_level_series = sea_level_series.sel(time=slice('1949-10', '2025'))

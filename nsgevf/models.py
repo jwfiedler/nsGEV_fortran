@@ -85,10 +85,10 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
     period = 'Y' if timescale == 'yearly' else 'M'
 
     if timescale == 'yearly':
-        mm, STNDtoMHHW, station_name, year0 = get_yearly_max_time_series(recordID, rsl_xr)
+        mm, STNDtoMHHW, station_name, year0 = get_yearly_max_time_series(recordID, rsl_xr, config)
         print(f"   Using YEARLY maxima ({len(mm)} observations)")
     else:
-        mm, STNDtoMHHW, station_name, year0 = get_monthly_max_time_series(recordID, rsl_xr)
+        mm, STNDtoMHHW, station_name, year0 = get_monthly_max_time_series(recordID, rsl_xr, config)
         print(f"   Using MONTHLY maxima ({len(mm)} observations)")
 
     mm['t'].to_csv(run_dir / 'T.txt', header=False, index=False)
@@ -96,8 +96,11 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
 
     ci_lag = 0
     mm = mm.copy()
+    mm.attrs['mma_trimmed'] = False
     if CIname != 'None' and CIname != None and CIname != 'O' and not CIname.startswith('MMA'):
-        _ci_values, ci_lag = get_covariate(mm['t_monthly_max'], CI_dir, CIname, recordID, period=period)
+        _monthly_ci_dir = config.get('MONTHLY_CI_DIR') if timescale == 'yearly' else None
+        _ci_values, ci_lag = get_covariate(mm['t_monthly_max'], CI_dir, CIname, recordID, period=period,
+                                           monthly_ci_dir=_monthly_ci_dir)
         mm['CI'] = _ci_values
         mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
     else:
@@ -105,7 +108,11 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
 
     if isinstance(CIname, str) and CIname != 'None' and CIname.startswith('MMA'):
         if timescale == 'yearly':
-            print(f"   NOTE: MMA covariate sampled at the month of each annual extreme (instantaneous).")
+            _mma_sampling = config.get('MMA_SAMPLING', 'instant')
+            if _mma_sampling == 'yearly-avg':
+                print(f"   NOTE: MMA covariate averaged over the water year (Oct-Sep) containing each annual extreme.")
+            else:
+                print(f"   NOTE: MMA covariate sampled at the month of each annual extreme (instantaneous).")
         # Check if CI.txt already exists and runWithoutModel is True to avoid recalculating MMA
         ci_file = run_dir / 'CI.txt'
 
@@ -126,9 +133,23 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
 
         if not skip_calculation:
             print(f"   Calculating MMA covariate data...")
-            mm['CI'], mm['sigma_MMA'] = get_covariate_MMA(mm['t_monthly_max'], CI_dir, config, recordID,
-                                                           timescale=timescale,
-                                                           mma_sampling=config.get('MMA_SAMPLING', 'instant'))
+            mm['CI'], mm['sigma_MMA'], mma_valid_mask = get_covariate_MMA(
+                mm['t_monthly_max'], CI_dir, config, recordID,
+                timescale=timescale,
+                mma_sampling=config.get('MMA_SAMPLING', 'instant'))
+
+            if not mma_valid_mask.all():
+                n_dropped = int((~mma_valid_mask).sum())
+                print(f"   NOTE: {n_dropped} of {len(mm)} months have no real MMA coverage "
+                      f"(outside the hourly record's range) and would otherwise be backfilled. "
+                      f"Trimming to the {int(mma_valid_mask.sum())} months with real coverage "
+                      f"so the covariate model isn't fit against fabricated data.")
+                mm = mm[mma_valid_mask].reset_index(drop=True)
+                mm.attrs['mma_trimmed'] = True
+                mm.attrs['mma_trimmed_n'] = n_dropped
+                mm['t'].to_csv(run_dir / 'T.txt', header=False, index=False)
+                mm['monthly_max'].to_csv(run_dir / 'Y.txt', header=False, index=False)
+
             mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
 
     print('Data prepared for model input in ', run_dir)
@@ -365,17 +386,32 @@ def run_seasonal_model(ridString, dirs, runWithoutModel=False, modelType='GEV_Se
     return x_s, w_s
 
 ## Long-term trend model
-def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T', nproc=1, limits=None):
+def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T', nproc=1, limits=None, fixed_trend_params=None):
     print("\nRunning long-term trend model selection...")
     x_T = np.concatenate((x_s, [1, 0, 0]))  # Long-term Trend flags: [seasonal(3), trend(1), covariate(2)]
 
     model_output_dir = Path(dirs['model_output_dir'])
     run_dir = Path(dirs['run_dir'])
 
-    if os.path.exists(model_output_dir / ridString / 'trend_params.json'):
+    # Narrow trend bounds if fixing from monthly model — with only ~30-75 annual
+    # block maxima, bLT is weakly identified and prone to hitting the LIMITS
+    # boundary (same rationale as fixing nodal/perigean from the monthly fit,
+    # which has ~12x more data).
+    _fix_trend = fixed_trend_params is not None and fixed_trend_params.get('has_trend')
+    if _fix_trend:
+        limits = dict(limits) if limits else {}
+        _eps = 0.0005
+        _blt = fixed_trend_params['bLT']
+        limits['bLT'] = [_blt - _eps, _blt + _eps]
+        print(f'  [fix-trend] Constraining bLT to {limits["bLT"]} (from monthly model: {_blt:.6f})')
+
+    _trend_cache = model_output_dir / ridString / 'trend_params.json'
+    if _trend_cache.exists() and not _fix_trend:
         print("Loading existing trend model from disk...")
-        w_T, x_T, mio, standard_error = load_model_json(model_output_dir / ridString / 'trend_params.json')
+        w_T, x_T, mio, standard_error = load_model_json(_trend_cache)
     else:
+        if _fix_trend and _trend_cache.exists():
+            print('  [fix-trend] Ignoring cached trend model; re-optimizing with constrained bounds.')
         limits = improve_convergence_limits(
             run_dir, 'trend', model_output_dir, ridString,
             tighten_factor=0.7, write_to_file=False, fallback_limits=limits
@@ -422,7 +458,16 @@ def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutMo
     else:
         SignifTrend = False
         print(f'Adding the trend is not significant at the 95% level! p-value: {pvalue:.2f}')
-    
+
+    # If monthly selected trend, force it into the yearly model regardless of yearly
+    # LRT — same rationale as forcing nodal/perigean in from monthly: the ~30-75
+    # annual block maxima are underpowered to independently confirm what the
+    # ~300-900 monthly observations already established, and dropping it back to
+    # x[3]=0 would misreport a real trend as zero rather than just less certain.
+    if _fix_trend and not SignifTrend:
+        SignifTrend = True
+        print(f'  [fix-trend] Forcing trend into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
     # Calculate trend from the GEV location parameter: mu(t) = b0 * exp(bLT * t) + ...
     # The trend in the location parameter is: d/dt[b0 * exp(bLT * t)] = b0 * bLT * exp(bLT * t)
     # For small bLT, this approximates to b0 * bLT per unit time
@@ -1248,7 +1293,7 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
 
     # Run the basic models for seasonal, trend and nodal and perigean cycle
     x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)
 
     # Run nodal and perigean models, using previous results for comparison
     x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
@@ -1299,6 +1344,93 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
         wcomp = wcompNP
 
     return STNDtoMHHW, station_name, year0, mm, x_s, w_s, SignifN, x_NPT, w_NPT, wcomp, SignifNP
+
+
+_PARAM_SEQUENCE = [
+    (0, ['b1', 'b2']), (1, ['b3', 'b4']), (2, ['b5', 'b6']), (3, ['bLT']),
+    (4, ['bCI']), (5, ['cCI']), (6, ['bN1', 'bN2']), (7, ['bP1', 'bP2']),
+]
+
+
+def _pin_baseline_limits(x, w, limits, eps=1e-4, free=('bCI', 'cCI')):
+    """
+    Return a copy of ``limits`` with every active parameter in ``w`` pinned to a
+    tight window around its fitted value, except those named in ``free``.
+
+    Used to refit only the covariate coefficient on a trimmed subset of the data
+    while holding the seasonal/trend/tidal shape fixed at its full-record estimate
+    (mirrors the existing --fix-tidal-from-monthly epsilon-pinning approach).
+    """
+    pinned = dict(limits)
+    pinned['b0'] = [w[1] - eps, w[1] + eps]
+    pinned['a0'] = [max(w[2] - eps, 1e-6), w[2] + eps]
+    pinned['g0'] = [w[3] - eps, w[3] + eps]
+
+    idx = 4
+    for flag_idx, names in _PARAM_SEQUENCE:
+        if flag_idx < len(x) and x[flag_idx]:
+            for name in names:
+                if name not in free and name in pinned:
+                    pinned[name] = [w[idx] - eps, w[idx] + eps]
+                idx += 1
+    return pinned
+
+
+def _compact_param_value(x, w, name):
+    """Return the fitted value of a named active parameter from a compact w
+    vector (w[0]=LL, w[1]=b0, w[2]=a0, w[3]=g0, then active params in
+    _PARAM_SEQUENCE order), or None if the parameter isn't active in x."""
+    idx = 4
+    for flag_idx, names in _PARAM_SEQUENCE:
+        if flag_idx < len(x) and x[flag_idx]:
+            for n in names:
+                if n == name:
+                    return w[idx]
+                idx += 1
+    return None
+
+
+def _at_limit(value, limits, name, eps=1e-4):
+    if value is None or name not in limits:
+        return False
+    lo, hi = limits[name]
+    return abs(value - lo) < eps or abs(value - hi) < eps
+
+
+def _refit_covariate_if_bLT_pinned(x_cvte1, w_cvte1, wcomp, x_NPT, w_NP_effective, ridString,
+                                    SignifNP, dirs, modelInfo, runWithoutModel, modelType,
+                                    saveModel, nproc, limits, calculate_uncertainty, already_pinned):
+    """
+    Detect-and-retry safeguard: bLT is only weakly identified once a covariate
+    with its own embedded secular trend (e.g. an MSLA source) enters the joint
+    refit, and can collinearly drift to its LIMITS boundary even when the
+    trend-only baseline model found a perfectly stable estimate. The existing
+    MMA-coverage-trimming safeguard (_pin_baseline_limits) already handles this
+    correctly when trimming happens to be triggered — this generalizes it to
+    fire on the boundary itself, so stations with full covariate coverage (no
+    trimming) are protected too, without touching the ~95% of stations whose
+    covariate refit already converges away from the boundary.
+    """
+    if already_pinned:
+        return x_cvte1, w_cvte1, wcomp, None
+    bLT_val = _compact_param_value(x_cvte1, w_cvte1, 'bLT')
+    if not _at_limit(bLT_val, limits, 'bLT'):
+        return x_cvte1, w_cvte1, wcomp, None
+
+    print(f'  [bLT-guard] {modelInfo["covariateName"]}: bLT landed at its limit ({bLT_val:.5f}) during '
+          f'the covariate refit — retrying with baseline params pinned to the trend-only estimate.')
+    model_output_dir = Path(dirs['model_output_dir'])
+    cached_path = model_output_dir / ridString / f'cvte_location_params_{modelInfo["covariateName"]}.json'
+    if cached_path.exists():
+        cached_path.unlink()
+
+    pinned_limits = _pin_baseline_limits(x_NPT, w_NP_effective, limits)
+    x_retry, w_retry, wcomp_retry, signif_retry = run_covariate_in_location_model(
+        x_NPT, w_NP_effective, w_NP_effective.copy(), ridString, SignifNP, dirs, modelInfo,
+        runWithoutModel=False, modelType=modelType, saveModel=saveModel, nproc=nproc,
+        limits=pinned_limits, calculate_uncertainty=calculate_uncertainty)
+    return x_retry, w_retry, wcomp_retry, signif_retry
+
 
 def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT, wcomp, SignifN, SignifNP, limits=None, timescale='monthly'):
     print('')
@@ -1362,6 +1494,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     SignifCvte1 = np.zeros(len(CI_list))
     magCvte1 = np.zeros(len(CI_list))
     LL_values = np.zeros(len(CI_list))  # Log-likelihood values
+    baseline_LL_values = np.zeros(len(CI_list))  # Baseline LL used for each CI's comparison
     n_obs = 0
 
     # Run the models with covariates, looping through the covariates
@@ -1385,22 +1518,40 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
                      'km': km,
                      'sigma_MMA': mm.get('sigma_MMA'),
                      'error_calculation': config.get('ERROR_CALCULATION', True)}
-        
-        wcomptemp = w_NPT.copy()
+
+        if mm.attrs.get('mma_trimmed'):
+            print(f'  [MMA-coverage] {CIname}: refitting baseline on {len(mm)} months with real '
+                  f'coverage (dropped {mm.attrs.get("mma_trimmed_n", 0)} fabricated/backfilled '
+                  f'months) for a valid comparison.')
+            pinned_limits = _pin_baseline_limits(x_NPT, w_NPT, limits)
+            w_NP_effective, _, _ = run_fitness(x_NPT, dirs, nproc, limits=pinned_limits, calculate_uncertainty=False)
+        else:
+            w_NP_effective = w_NPT
+
+        wcomptemp = w_NP_effective.copy()
         calculate_uncertainty = config.get('ERROR_CALCULATION', False)
 
-        x_cvte1, w_cvte1, wcomptemp, SignifCvte1[i] = run_covariate_in_location_model(x_NPT, w_NPT, wcomptemp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP',saveModel=False, nproc=nproc, limits=limits, calculate_uncertainty=False)
+        x_cvte1, w_cvte1, wcomptemp, SignifCvte1[i] = run_covariate_in_location_model(x_NPT, w_NP_effective, wcomptemp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP',saveModel=False, nproc=nproc, limits=limits, calculate_uncertainty=False)
+        x_cvte1, w_cvte1, wcomptemp, _signif_retry = _refit_covariate_if_bLT_pinned(
+            x_cvte1, w_cvte1, wcomptemp, x_NPT, w_NP_effective, ridString, SignifNP, dirs, modelInfo,
+            runWithoutModel, 'GEV_S_T_Cv_NP', False, nproc, limits, False,
+            already_pinned=bool(mm.attrs.get('mma_trimmed')))
+        if _signif_retry is not None:
+            SignifCvte1[i] = _signif_retry
         magCvte1[i] = w_cvte1[-1]
-        
+
         # Store log-likelihood (all models have same number of parameters, so LL comparison is sufficient)
         LL_values[i] = w_cvte1[0]  # stored as first element
-    
+        baseline_LL_values[i] = w_NP_effective[0]
+
     # Find the model with the best fit based on log-likelihood (all models have same # of parameters)
     best_model = np.nanargmax(LL_values)  # Higher log-likelihood is better
     best_LL = LL_values[best_model]
 
-    # Check if the best covariate is significantly better than baseline (w_NPT)
-    baseline_LL = w_NPT[0]  # Log-likelihood of baseline model (seasonal+trend+tidal)
+    # Check if the best covariate is significantly better than baseline.
+    # Uses the baseline matching whatever sample the winning covariate was fit on
+    # (the full record, or a trimmed real-MMA-coverage subset — see prep_model_input_data).
+    baseline_LL = baseline_LL_values[best_model]
     delta_LL_vs_baseline = best_LL - baseline_LL
     LRT_vs_baseline = 2 * delta_LL_vs_baseline
     critical_value = chi2.ppf(0.95, df=1)  # 3.84 for 1 degree of freedom
@@ -1527,9 +1678,24 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
                  'sigma_MMA': mm.get('sigma_MMA'),
                  'error_calculation': config.get('ERROR_CALCULATION', True)}
     
-    wcomp_noN = wcomp.copy()
-    
-    x_cvte1, w_cvte1, wcomp, SignifCvte1_best = run_covariate_in_location_model(x_NPT, w_NPT, wcomp, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', saveModel=True, nproc=nproc, limits=limits, calculate_uncertainty=False)
+    w_NP_final, wcomp_final = w_NPT, wcomp
+    if mm.attrs.get('mma_trimmed'):
+        print(f'  [MMA-coverage] {CI_list[best_model]}: refitting final baseline on {len(mm)} months '
+              f'with real coverage (dropped {mm.attrs.get("mma_trimmed_n", 0)} fabricated/backfilled '
+              f'months).')
+        pinned_limits = _pin_baseline_limits(x_NPT, w_NPT, limits)
+        w_NP_final, _, _ = run_fitness(x_NPT, dirs, nproc, limits=pinned_limits, calculate_uncertainty=False)
+        wcomp_final = w_NP_final.copy()
+
+    wcomp_noN = wcomp_final.copy()
+
+    x_cvte1, w_cvte1, wcomp, SignifCvte1_best = run_covariate_in_location_model(x_NPT, w_NP_final, wcomp_final, ridString, SignifNP, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', saveModel=True, nproc=nproc, limits=limits, calculate_uncertainty=False)
+    x_cvte1, w_cvte1, wcomp, _signif_retry = _refit_covariate_if_bLT_pinned(
+        x_cvte1, w_cvte1, wcomp, x_NPT, w_NP_final, ridString, SignifNP, dirs, modelInfo,
+        runWithoutModel, 'GEV_S_T_Cv_NP', True, nproc, limits, False,
+        already_pinned=bool(mm.attrs.get('mma_trimmed')))
+    if _signif_retry is not None:
+        SignifCvte1_best = _signif_retry
     
     # We are not running the scale model here, as it is not needed for the final model.
     # If you want to run the scale model, uncomment the following lines:
@@ -1599,7 +1765,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     # now run CI models without nodal component
     print('Running models with climate index without nodal component...')
     x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)    # x_cvte1, w_cvte1, wcomp, Sig = run_covariate_in_location_model(x_T, w_T, w_T, ridString, False, False, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)    # run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString,Sig, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)    # x_cvte1, w_cvte1, wcomp, Sig = run_covariate_in_location_model(x_T, w_T, w_T, ridString, False, False, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)    # run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString,Sig, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)
     # Test covariate against trend model (if trend significant) or seasonal model (if not)
     if SignifTrend:
         x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
