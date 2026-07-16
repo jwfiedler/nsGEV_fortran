@@ -52,11 +52,11 @@ if host_machine.system() == 'darwin'
 elif host_machine.system() == 'windows'
   platform_fort_args = []
   platform_c_args    = []
-  platform_link_args = ['-Wl,--whole-archive']   # pull in all f2py runtime symbols
+  platform_link_args = ['-Wl,--allow-multiple-definition']
 else  # linux
   platform_fort_args = []
   platform_c_args    = []
-  platform_link_args = ['-Wl,--whole-archive', '-Wl,--allow-multiple-definition']
+  platform_link_args = [] # ['-Wl,--whole-archive', '-Wl,--allow-multiple-definition']
 endif
 
 py.extension_module('_sceua',

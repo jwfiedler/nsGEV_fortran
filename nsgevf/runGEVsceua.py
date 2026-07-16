@@ -174,12 +174,12 @@ def make_normed_climate_indices_csv(config, dirs):
     valid_mask = climate_indices.notna().all(axis=1)
     valid_dates = climate_indices.index[valid_mask]
     if len(valid_dates) == 0:
-        raise ValueError("No overlapping valid data found across climate indices — "
+        raise ValueError("No overlapping valid data found across climate indices -- "
                          "check for sentinel values or mismatched date ranges.")
     first_valid, last_valid = valid_dates[0], valid_dates[-1]
     climate_indices = climate_indices.loc[first_valid:last_valid]
     print(f"Normalizing climate indices over common period: "
-          f"{first_valid.date()} – {last_valid.date()} ({len(valid_dates)} months)")
+          f"{first_valid.date()} - {last_valid.date()} ({len(valid_dates)} months)")
 
     # Normalize over the common window
     climate_indices = (climate_indices - climate_indices.mean()) / climate_indices.std()
