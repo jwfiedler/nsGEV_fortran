@@ -12,6 +12,7 @@ import warnings
 
 from .io import get_monthly_max_time_series, get_yearly_max_time_series
 from .correlation import get_covariate, get_covariate_MMA, calculate_p_value
+from .core import _CHROM_PARAM_SEQUENCE as _PARAM_SEQUENCE
 from .stats import save_model_to_netcdf
 from .optimization import fitness, stepwise, remove_files, improve_convergence_limits
 
@@ -1232,12 +1233,6 @@ def run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString, SignifCvte1
 
     return x_cvte2, w_cvte2, wcomp, SignifCvte2
 
-_CI_PARAM_SEQUENCE = [
-    (0, ['b1', 'b2']), (1, ['b3', 'b4']), (2, ['b5', 'b6']), (3, ['bLT']),
-    (4, ['bCI']), (5, ['cCI']), (6, ['bN1', 'bN2']), (7, ['bP1', 'bP2']),
-]
-
-
 def _veto_unidentifiable_covariate(x_best, w_best, mio, standard_error, limits, ridString, dirs, nproc=1):
     """
     Drop bCI/cCI from the saved model if its standard error is wildly out of
@@ -1272,7 +1267,7 @@ def _veto_unidentifiable_covariate(x_best, w_best, mio, standard_error, limits, 
     se = np.asarray(standard_error, dtype=float)
     idx_map = {}  # param name -> index into the compact w vector (0=LL, 1=b0, 2=a0, 3=xi, 4+=dynamic)
     idx = 4
-    for flag_idx, names in _CI_PARAM_SEQUENCE:
+    for flag_idx, names in _PARAM_SEQUENCE:
         if flag_idx < len(x_best) and x_best[flag_idx]:
             for name in names:
                 idx_map[name] = idx
@@ -1571,12 +1566,6 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
         wcomp = wcompNP
 
     return STNDtoMHHW, station_name, year0, mm, x_s, w_s, SignifN, x_NPT, w_NPT, wcomp, SignifNP
-
-
-_PARAM_SEQUENCE = [
-    (0, ['b1', 'b2']), (1, ['b3', 'b4']), (2, ['b5', 'b6']), (3, ['bLT']),
-    (4, ['bCI']), (5, ['cCI']), (6, ['bN1', 'bN2']), (7, ['bP1', 'bP2']),
-]
 
 
 def _pin_baseline_limits(x, w, limits, eps=1e-4, free=('bCI', 'cCI')):

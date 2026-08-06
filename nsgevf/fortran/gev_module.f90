@@ -21,6 +21,7 @@ module gev_data
   !   icromo(6) = covariate in scale           (cCI)
   !   icromo(7) = nodal tidal cycle (18.61 yr) (bN1, bN2)
   !   icromo(8) = perigean tidal cycle (4.425 yr) (bP1, bP2)
-  integer, dimension(8) :: icromo
+  !   icromo(9) = annual seasonal cycle in scale (a1, a2)
+  integer, dimension(9) :: icromo
 
 end module gev_data

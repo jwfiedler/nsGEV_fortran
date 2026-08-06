@@ -12,8 +12,8 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
   ! y_in(n)         : sea-level block maxima (m)
   ! ci_in(n)        : covariate time series (e.g. MMA); pass zeros if unused
   ! n               : number of observations
-  ! chromosome(nchrom) : binary flags (0/1) for model components (length 8)
-  ! nchrom          : length of chromosome array (must be 8)
+  ! chromosome(nchrom) : binary flags (0/1) for model components (length 9)
+  ! nchrom          : length of chromosome array (must be 9)
   ! bl(nopt)        : lower bounds for each parameter
   ! bu(nopt)        : upper bounds for each parameter
   ! nopt            : number of optimized parameters
@@ -62,7 +62,7 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
   Y(1:n)        = y_in(1:n)
   serieCV(1:n)  = ci_in(1:n)
 
-  do i = 1, min(nchrom, 8)
+  do i = 1, min(nchrom, 9)
     icromo(i) = chromosome(i)
   end do
 

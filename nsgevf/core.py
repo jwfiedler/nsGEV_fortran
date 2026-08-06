@@ -18,15 +18,18 @@ def run_sceua(T, Y, CI, chromosome, bounds, *,
         Block maxima (monthly or yearly sea-level maxima, metres).
     CI : array_like, shape (n,)
         Covariate time series (e.g. MMA). Pass zeros if unused.
-    chromosome : array_like, shape (8,), dtype int
+    chromosome : array_like, shape (8,) or (9,), dtype int
         Binary flags activating model components:
           [annual, semiannual, triannual, trend, cov_location,
-           cov_scale, nodal, perigean]
+           cov_scale, nodal, perigean, scale_seasonal]
+        A length-8 chromosome (no scale_seasonal flag) is still accepted
+        for backward compatibility -- the ninth flag is treated as 0.
     bounds : dict
         Parameter bounds keyed by name. Required keys (in order):
           b0, a0, g0, [b1, b2], [b3, b4], [b5, b6], [bLT],
-          [bCI], [cCI], [bN1, bN2], [bP1, bP2]
-        Each value is [lower, upper].
+          [bCI], [cCI], [bN1, bN2], [bP1, bP2], [a1, a2]
+        Each value is [lower, upper]. Only the keys needed for whichever
+        chromosome flags are active must be present.
     maxn : int
         Maximum number of likelihood evaluations.
     kstop : int
@@ -104,7 +107,8 @@ _PARAM_ORDER = ['b0', 'a0', 'g0',
                 'bCI',        # covariate location (icromo[4])
                 'cCI',        # covariate scale (icromo[5])
                 'bN1', 'bN2', # nodal (icromo[6])
-                'bP1', 'bP2'] # perigean (icromo[7])
+                'bP1', 'bP2', # perigean (icromo[7])
+                'a1', 'a2']   # annual seasonal in scale (icromo[8])
 
 _CHROM_PARAMS = {
     0: ['b1', 'b2'],
@@ -115,7 +119,16 @@ _CHROM_PARAMS = {
     5: ['cCI'],
     6: ['bN1', 'bN2'],
     7: ['bP1', 'bP2'],
+    8: ['a1', 'a2'],
 }
+
+# (chromosome flag index, [compact-w param names]) in Fortran-unpacking order --
+# same information as _CHROM_PARAMS, as an ordered list instead of a dict, for
+# callers that need to walk the sequence in order (e.g. building a compact w
+# vector's index map). This used to be hand-copied in analysis.py and (twice)
+# in models.py; those now import it from here so there is exactly one place
+# that defines the chromosome layout.
+_CHROM_PARAM_SEQUENCE = [(i, _CHROM_PARAMS[i]) for i in sorted(_CHROM_PARAMS)]
 
 
 def _build_bounds(chromosome, bounds):

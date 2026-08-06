@@ -12,17 +12,11 @@ import numpy as np
 import pandas as pd
 
 from .stats import getTimeDependentReturnValue
+from .core import _CHROM_PARAM_SEQUENCE as _PARAM_SEQUENCE
 
 # Matches the RETURN_PERIODS convention already used in methods_boston.ipynb /
 # methods_mayport.ipynb for return-level-curve plots.
 RETURN_PERIODS_DEFAULT = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
-
-# (x-flag index, [compact-w param names]) — same active-parameter ordering as
-# adjust_w_for_plotting / build_amplitude_summary._extract_params.
-_PARAM_SEQUENCE = [
-    (0, ['b1', 'b2']), (1, ['b3', 'b4']), (2, ['b5', 'b6']), (3, ['bLT']),
-    (4, ['bCI']), (5, ['cCI']), (6, ['bN1', 'bN2']), (7, ['bP1', 'bP2']),
-]
 
 
 def _compact_param_index_map(x):

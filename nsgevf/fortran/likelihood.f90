@@ -6,7 +6,8 @@ real(8) function functn(nopt, x)
   !   - A long-term trend (exponential form: b0 * exp(bLT * T))
   !   - A covariate (e.g. mean monthly anomaly)
   !   - Nodal (18.61-year) and perigean (4.425-year) tidal cycles
-  ! The scale parameter (psi) can also include a covariate term.
+  ! The scale parameter (psi) can also include an annual seasonal cycle
+  ! and/or a covariate term.
   !
   ! Parameters are selected by the chromosome flags in gev_data%icromo.
   ! Returns the NEGATIVE log-likelihood (SCE-UA minimizes).
@@ -27,6 +28,7 @@ real(8) function functn(nopt, x)
   real(8) :: b1, b2, b3, b4, b5, b6
   real(8) :: bLT, bCI, cCI
   real(8) :: bN1, bN2, bP1, bP2
+  real(8) :: a1, a2
 
   ! Angular frequencies
   real(8), parameter :: pi    = 3.141592653589793d0
@@ -53,6 +55,7 @@ real(8) function functn(nopt, x)
   bCI = 0.0d0; cCI = 0.0d0
   bN1 = 0.0d0; bN2 = 0.0d0
   bP1 = 0.0d0; bP2 = 0.0d0
+  a1  = 0.0d0; a2  = 0.0d0
 
   k = 4
 
@@ -85,7 +88,11 @@ real(8) function functn(nopt, x)
   end if
 
   if (icromo(8) == 1) then
-    bP1 = x(k);  bP2 = x(k+1)
+    bP1 = x(k);  bP2 = x(k+1);  k = k + 2
+  end if
+
+  if (icromo(9) == 1) then
+    a1 = x(k);   a2 = x(k+1)
   end if
 
   ! -----------------------------------------------------------------
@@ -104,7 +111,7 @@ real(8) function functn(nopt, x)
             + bP1 * cos(ak4  * T) + bP2 * sin(ak4  * T)  &
             + bCI * serieCV(i)
 
-    apsit(i) = a0 + cCI * serieCV(i)
+    apsit(i) = a0 + a1 * cos(ak * T) + a2 * sin(ak * T) + cCI * serieCV(i)
 
     factor(i) = 1.0d0 + g0 * (Y(i) - amut(i)) / apsit(i)
 
