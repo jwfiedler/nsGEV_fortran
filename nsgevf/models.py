@@ -11,7 +11,7 @@ import subprocess
 import warnings
 
 from .io import get_monthly_max_time_series, get_yearly_max_time_series
-from .correlation import get_covariate, get_covariate_MMA
+from .correlation import get_covariate, get_covariate_MMA, calculate_p_value
 from .stats import save_model_to_netcdf
 from .optimization import fitness, stepwise, remove_files, improve_convergence_limits
 
@@ -99,8 +99,9 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
     mm.attrs['mma_trimmed'] = False
     if CIname != 'None' and CIname != None and CIname != 'O' and not CIname.startswith('MMA'):
         _monthly_ci_dir = config.get('MONTHLY_CI_DIR') if timescale == 'yearly' else None
+        _covariate_names = config['COVARIATE'] if isinstance(config['COVARIATE'], list) else [config['COVARIATE']]
         _ci_values, ci_lag = get_covariate(mm['t_monthly_max'], CI_dir, CIname, recordID, period=period,
-                                           monthly_ci_dir=_monthly_ci_dir)
+                                           monthly_ci_dir=_monthly_ci_dir, covariate_names=_covariate_names)
         mm['CI'] = _ci_values
         mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
     else:
@@ -517,9 +518,66 @@ def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutMo
         #save_model_to_netcdf(x,w,mio,ReturnPeriod,modelName,savepath, modelInfo):
     return x_T, w_T, SignifTrend
 
+def _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo):
+    """
+    Rotate fixed nodal/perigean coefficients to account for a year0 mismatch
+    between the model they were fit on (usually monthly) and the model
+    they're being pinned into (usually yearly).
+
+    bN1/bN2/bP1/bP2 parameterize cos/sin terms in modelInfo['t'], which is
+    years since that specific model's own year0 -- not a shared absolute
+    epoch. year0 is independently computed per timescale (monthly: first
+    calendar year of its first monthly maximum; yearly: first *water* year
+    present), so the two can differ, typically by exactly 1 year when a
+    station's record starts late in a calendar year and its first water
+    year rolls forward. Reusing (bN1,bN2)/(bP1,bP2) unchanged across that
+    offset amounts to evaluating the same cosine/sine pair at a shifted
+    phase without correcting for it -- a 1-year offset is an ~81 degree
+    phase error for the 4.425-yr perigean cycle (worse than nodal's ~19
+    degrees, since perigean's shorter period makes it more sensitive to a
+    fixed-size epoch shift). This showed up as a visible, growing phase
+    drift between the monthly and yearly perigean/nodal curves in
+    methods_climate_indices.ipynb's component plot for Anchorage, traced to
+    its monthly year0=1978 vs yearly year0=1979.
+
+    No-op (returns fixed_tidal_params unchanged) if year0 isn't present on
+    the source dict (e.g. an older run before this was added) or matches
+    the target model's year0 already.
+    """
+    if fixed_tidal_params is None:
+        return None
+    src_year0 = fixed_tidal_params.get('year0')
+    if src_year0 is None:
+        return fixed_tidal_params
+    dst_year0 = float(modelInfo['year0'])
+    delta = dst_year0 - src_year0
+    if abs(delta) < 1e-9:
+        return fixed_tidal_params
+
+    out = dict(fixed_tidal_params)
+    for period, (k1, k2) in ((18.61, ('bN1', 'bN2')), (4.425, ('bP1', 'bP2'))):
+        b1, b2 = fixed_tidal_params.get(k1, 0.0), fixed_tidal_params.get(k2, 0.0)
+        # b1*cos(w*t_src) + b2*sin(w*t_src) with t_src = t_dst + delta
+        # (t_src = t_dst + delta since src_year0 + t_src == dst_year0 + t_dst)
+        # = b1*cos(w*t_dst + w*delta) + b2*sin(w*t_dst + w*delta)
+        # = [b1*cos(w*delta) + b2*sin(w*delta)]*cos(w*t_dst)
+        #   + [-b1*sin(w*delta) + b2*cos(w*delta)]*sin(w*t_dst)
+        w_ang = 2 * np.pi / period * delta
+        out[k1] = b1 * np.cos(w_ang) + b2 * np.sin(w_ang)
+        out[k2] = -b1 * np.sin(w_ang) + b2 * np.cos(w_ang)
+    print(f'  [fix-tidal] Re-phasing fixed tidal params for year0 mismatch '
+          f'(source={src_year0:.0f}, target={dst_year0:.0f}, delta={delta:+.2f}yr): '
+          f"bN1/bN2 {fixed_tidal_params.get('bN1',0):.4f}/{fixed_tidal_params.get('bN2',0):.4f} -> "
+          f"{out['bN1']:.4f}/{out['bN2']:.4f}, "
+          f"bP1/bP2 {fixed_tidal_params.get('bP1',0):.4f}/{fixed_tidal_params.get('bP2',0):.4f} -> "
+          f"{out['bP1']:.4f}/{out['bP2']:.4f}")
+    return out
+
+
 ## Nodal cycle model
 def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_N', nproc=1, limits=None, fixed_tidal_params=None):
     print("\nRunning nodal cycle model selection...")
+    fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
     run_dir = Path(dirs['run_dir'])
     remove_files(dirs)
@@ -582,6 +640,20 @@ def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo,
     if _fix_nodal and not SignifN:
         SignifN = True
         print(f'  [fix-tidal] Forcing nodal into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
+    # Symmetric case: if monthly did NOT select nodal, never let it register as
+    # "significant" here regardless of what the yearly LRT says. bN1/bN2 are
+    # pinned to [-eps, eps] specifically because monthly (with far more
+    # observations) already ruled nodal out -- but with only ~50-75 yearly
+    # points, even a tightly-bounded extra parameter can produce a small LL
+    # gain from noise that crosses the p<0.05 bar (found at Galveston Pier 21,
+    # station 8771450: nodal came back "significant" at p=0.02 while pinned to
+    # +-0.003, which doesn't reflect a real nodal signal monthly couldn't see).
+    if _suppress_nodal and SignifN:
+        print(f'  [fix-tidal] Overriding: nodal was NOT selected by monthly, so not including it in '
+              f'the yearly model despite p={pvalue:.3f} (a tightly-bounded term can still look '
+              f'"significant" at this sample size from noise alone).')
+        SignifN = False
 
     if not SignifN:
         # Decide which comparison model to revert to
@@ -673,6 +745,7 @@ def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo,
 
 def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
     print("\nRunning perigean cycle model selection...")
+    fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
     run_dir = Path(dirs['run_dir'])
     remove_files(dirs)
@@ -766,6 +839,15 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
         SignifP = True
         print(f'  [fix-tidal] Forcing perigean into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
 
+    # Symmetric case: if monthly did NOT select perigean, never let it register
+    # as "significant" here regardless of the yearly LRT -- see run_nodal_model's
+    # matching override for the full rationale (found at Galveston Pier 21).
+    if _suppress_perigean and SignifP:
+        print(f'  [fix-tidal] Overriding: perigean was NOT selected by monthly, so not including it in '
+              f'the yearly model despite p={pvalue:.3f} (a tightly-bounded term can still look '
+              f'"significant" at this sample size from noise alone).')
+        SignifP = False
+
     if not SignifP:
         # Perigean cycle not significant - revert to the comparison model instead of re-running optimization
         x_P[-1] = 0  # Set the perigean component flag to zero
@@ -818,6 +900,7 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
 
 def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
     print("\nRunning perigean and nodal (combined) cycle model selection...")
+    fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
     run_dir = Path(dirs['run_dir'])
     remove_files(dirs)
@@ -895,6 +978,18 @@ def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, m
     if (_fix_nodal or _fix_perigean) and not SignifNP:
         SignifNP = True
         print(f'  [fix-tidal] Forcing nodal+perigean into yearly model (selected by monthly, p={pvalue:.3f} not significant in yearly).')
+
+    # Symmetric case: if monthly selected NEITHER nodal nor perigean, never let
+    # this combined term register as "significant" regardless of the yearly
+    # LRT -- see run_nodal_model's matching override for the full rationale
+    # (found at Galveston Pier 21). A mixed case (one fixed, one suppressed)
+    # is already handled by the "force" branch above, since fixing either term
+    # is enough to make this combined model the one that should be reported.
+    if _suppress_nodal and _suppress_perigean and SignifNP:
+        print(f'  [fix-tidal] Overriding: neither nodal nor perigean was selected by monthly, so not '
+              f'including the combined term in the yearly model despite p={pvalue:.3f} (a tightly-bounded '
+              f'term can still look "significant" at this sample size from noise alone).')
+        SignifNP = False
 
     if not SignifNP:
         # Perigean+Nodal cycles not significant - revert to the comparison model
@@ -1137,6 +1232,134 @@ def run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString, SignifCvte1
 
     return x_cvte2, w_cvte2, wcomp, SignifCvte2
 
+_CI_PARAM_SEQUENCE = [
+    (0, ['b1', 'b2']), (1, ['b3', 'b4']), (2, ['b5', 'b6']), (3, ['bLT']),
+    (4, ['bCI']), (5, ['cCI']), (6, ['bN1', 'bN2']), (7, ['bP1', 'bP2']),
+]
+
+
+def _veto_unidentifiable_covariate(x_best, w_best, mio, standard_error, limits, ridString, dirs, nproc=1):
+    """
+    Drop bCI/cCI from the saved model if its standard error is wildly out of
+    scale for the parameter's own bound range -- the signature of a singular
+    or near-singular Hessian (some parameter direction is aliased/collinear
+    with another given too few observations), not a real, well-constrained
+    covariate effect.
+
+    Found at Woods Hole's yearly fit (71 observations): the location+scale
+    model won the LRT purely on log-likelihood, but its fixed trend term
+    (bLT, nominally pinned from the monthly model) came back with a Hessian
+    standard error of ~3e8 against a [-0.01, 0.02] bound -- ~1e10x too large,
+    meaning bLT and bP1 (the 4.4-yr perigean cycle) are collinear at this
+    sample size and the fit is numerically degenerate. The LRT step can't see
+    this since it only compares log-likelihoods of an otherwise-valid-looking
+    optimum, so this check runs after the fact, right before the "best" model
+    is persisted, over whichever standard_error was actually computed for it.
+    Checks bCI/cCI specifically (not every parameter) since those are the
+    ones whose amplitude gets reported and could mislead a reader if wrong;
+    an unstable bLT/bP1 pair is a symptom worth logging, but isn't vetoed
+    here since trend/perigean terms are validated elsewhere in the pipeline.
+
+    If bCI or cCI needs dropping, re-optimizes with that term's flag turned
+    off (dropping a param changes the compact w vector's layout, so the
+    surviving parameters can't just be sliced out of the old w/mio/se) and
+    returns the corrected (x, w, mio, standard_error). Otherwise returns the
+    inputs unchanged.
+    """
+    if standard_error is None or np.all(np.asarray(standard_error) == 0):
+        return x_best, w_best, mio, standard_error  # uncertainty not computed; nothing to check
+
+    se = np.asarray(standard_error, dtype=float)
+    idx_map = {}  # param name -> index into the compact w vector (0=LL, 1=b0, 2=a0, 3=xi, 4+=dynamic)
+    idx = 4
+    for flag_idx, names in _CI_PARAM_SEQUENCE:
+        if flag_idx < len(x_best) and x_best[flag_idx]:
+            for name in names:
+                idx_map[name] = idx
+                idx += 1
+
+    veto_flag_idx = None
+    for name in idx_map:
+        se_idx = idx_map[name] - 1  # se excludes only the leading LL slot, so se[i] pairs with w[i+1]
+        if se_idx < 0 or se_idx >= len(se):
+            continue
+        bound = abs(limits[name][1] - limits[name][0]) if (limits and name in limits) else None
+        if not bound or se[se_idx] <= 100 * bound:
+            continue
+        if name in ('bCI', 'cCI'):
+            print(f'  WARNING [{ridString}]: {name} standard error ({se[se_idx]:.3g}) is >100x its '
+                  f'bound range ({bound:.3g}) -- unidentifiable fit, dropping {name} from best model.')
+            veto_flag_idx = 4 if name == 'bCI' else 5
+        else:
+            print(f'  NOTE [{ridString}]: {name} standard error ({se[se_idx]:.3g}) is >100x its '
+                  f'bound range ({bound:.3g}) -- likely collinear with another term at this sample '
+                  f'size; not vetoing since {name} is not a reported covariate amplitude.')
+
+    if veto_flag_idx is None:
+        return x_best, w_best, mio, standard_error
+
+    x_trimmed = x_best.copy()
+    x_trimmed[veto_flag_idx] = 0
+    w_trimmed, mio_trimmed, se_trimmed = run_fitness(
+        x_trimmed, dirs, nproc=1, limits=limits, calculate_uncertainty=True
+    )
+    return x_trimmed, w_trimmed, mio_trimmed, se_trimmed
+
+
+def save_best_model_from_memory(x_best, w_best, ridString, dirs, modelInfo, limits=None):
+    """
+    Save best_params.json / RL_best.nc directly from an in-memory (x, w) pair,
+    without re-reading a cvte_*_params_<name>.json cache file.
+
+    Used by the no-nodal covariate fallback in run_CI_models: that path and the
+    tidal-inclusive covariate test both write to the same
+    cvte_location_params_<name>.json filename, so re-reading from disk (as
+    run_best_model does) can silently pick up the wrong test's result. Taking
+    x/w directly from the caller's local variables avoids that collision.
+    """
+    print("\nFinalizing best model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    x_best = ensure_cromo_flags(x_best)
+    w_best = np.asarray(w_best, dtype=float)
+
+    print("Calculating uncertainty for best model (Hessian only, no re-optimization)...")
+    w_best, mio, standard_error = run_fitness(
+        x_best, dirs, nproc=1,
+        limits=limits,
+        calculate_uncertainty=True,
+        hessian_only=True,
+        initial_params=w_best
+    )
+
+    x_best, w_best, mio, standard_error = _veto_unidentifiable_covariate(
+        x_best, w_best, mio, standard_error, limits, ridString, dirs, nproc=1)
+
+    output = {
+        'w': w_best.tolist(),
+        'mio': mio.tolist() if mio is not None else np.eye(len(w_best)-1).tolist(),
+        'standard_error': standard_error.tolist() if standard_error is not None else np.zeros(len(w_best)-1).tolist(),
+        'x': x_best.tolist()
+    }
+    output['modelInfo'] = modelInfo
+    for _key in ('covariate', 't', 'monthlyMax'):
+        _val = output['modelInfo'][_key]
+        if hasattr(_val, 'tolist'):
+            output['modelInfo'][_key] = _val.tolist()
+
+    stnd_to_mhhw = output['modelInfo']['STNDtoMHHW']
+    if hasattr(stnd_to_mhhw, '__len__') and not isinstance(stnd_to_mhhw, str):
+        output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw[0]
+    else:
+        output['modelInfo']['STNDtoMHHW'] = stnd_to_mhhw
+
+    savepath = Path(model_output_dir) / ridString / "best_params.json"
+    with open(savepath, 'w') as f:
+        json.dump(output, f, cls=_NumpyEncoder)
+
+    savepath = Path(model_output_dir) / ridString / "RL_best.nc"
+    save_model_to_netcdf(x_best, w_best, mio, modelName='Model_GEV_S_T_Cv_N.exe', savepath=savepath, modelInfo=modelInfo)
+
+
 def run_best_model(x_cvte, w_cvte, wcomp, SignifCvte2, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_Cv_NP', nproc=1, limits=None):
     print("\nFinalizing best model selection...")
     model_output_dir = Path(dirs['model_output_dir'])
@@ -1191,6 +1414,9 @@ def run_best_model(x_cvte, w_cvte, wcomp, SignifCvte2, ridString, dirs, modelInf
         print(f"WARNING: Covariate file not found, running optimization for best model...")
         w_best, mio, standard_error = run_fitness(x_best, dirs, nproc, limits=limits, calculate_uncertainty=True)
 
+    x_best, w_best, mio, standard_error = _veto_unidentifiable_covariate(
+        x_best, w_best, mio, standard_error, limits, ridString, dirs, nproc=1)
+
     # Save as best_params.json
     # Handle None values for mio and standard_error (when calculate_uncertainty=False)
     output = {
@@ -1200,9 +1426,10 @@ def run_best_model(x_cvte, w_cvte, wcomp, SignifCvte2, ridString, dirs, modelInf
         'x': x_best.tolist()
     }
     output['modelInfo'] = modelInfo
-    output['modelInfo']['covariate'] = output['modelInfo']['covariate'].tolist()
-    output['modelInfo']['t'] = output['modelInfo']['t'].tolist()
-    output['modelInfo']['monthlyMax'] = output['modelInfo']['monthlyMax'].tolist()
+    for _key in ('covariate', 't', 'monthlyMax'):
+        _val = output['modelInfo'][_key]
+        if hasattr(_val, 'tolist'):
+            output['modelInfo'][_key] = _val.tolist()
     
     stnd_to_mhhw = output['modelInfo']['STNDtoMHHW']
     if hasattr(stnd_to_mhhw, '__len__') and not isinstance(stnd_to_mhhw, str):
@@ -1432,6 +1659,149 @@ def _refit_covariate_if_bLT_pinned(x_cvte1, w_cvte1, wcomp, x_NPT, w_NP_effectiv
     return x_retry, w_retry, wcomp_retry, signif_retry
 
 
+def _get_raw_correlation(CI_dir, recordID, CIname, timescale, monthly_ci_dir=None):
+    """
+    Read a covariate's own raw (pre-fit) correlation against the block maxima
+    from CI_correlation_results.csv -- the same lag-search output used by
+    get_covariate() to decide the lag, but here used to gate which candidates
+    are even allowed to compete in model selection.
+
+    Mirrors get_covariate()'s lag_source_dir logic: yearly always defers to
+    the monthly search (12x more observations to detect a real correlation).
+
+    Returns (correlation, n_used) or (None, None) if not found.
+    """
+    lag_source_dir = Path(monthly_ci_dir) if (timescale == 'yearly' and monthly_ci_dir is not None) else Path(CI_dir)
+    lag_suffix = '_yearly' if (timescale == 'yearly' and monthly_ci_dir is None) else ''
+    corr_csv = lag_source_dir / f'CI_correlation_results{lag_suffix}.csv'
+    if not corr_csv.exists():
+        return None, None
+    df = pd.read_csv(corr_csv)
+    id_col = 'stationID' if 'stationID' in df.columns else 'recordID'
+    df[id_col] = df[id_col].astype(str)
+    rows = df[(df[id_col] == str(int(recordID))) & (df['climateIndex'] == CIname)]
+    if len(rows) == 0:
+        return None, None
+    row = rows.iloc[-1]
+    return row.get('max_corr'), row.get('n_obs')
+
+
+def _correlation_gate(CI_list, LL_values, CI_dir, recordID, timescale, monthly_ci_dir, n_obs, alpha=0.05, min_r=0.10):
+    """
+    Restrict model selection to covariates whose own raw correlation is both
+    statistically significant AND at least a small real effect size at this
+    sample size, rather than letting any candidate win model comparison
+    purely on log-likelihood.
+
+    Found via Toke Point (station 9440910): PDO won monthly model selection
+    with raw correlation r=0.036 (nowhere near significant at n=589, which
+    needs r>~0.08) by a log-likelihood margin of just 0.73 over RONI, whose
+    own raw correlation (r=0.179, lag 15mo) *was* significant and exceeded
+    the fixed min_corr=0.15 threshold get_covariate() already uses elsewhere
+    -- PDO should never have been in contention. A broader survey found 93 of
+    170 monthly stations had a "winning" covariate below that same fixed
+    0.15 threshold, and it's disproportionately PDO (21/22 of its wins).
+
+    Using a fixed correlation cutoff is itself wrong, though: statistical
+    significance for a Pearson r depends on sample size (a t-test on the
+    correlation), and n varies enormously between stations/timescales (~50
+    yearly vs ~600-900 monthly) and even between candidate covariates at the
+    same station (indices have different record-length overlaps with the
+    station). So this computes each candidate's own p-value via
+    calculate_p_value(r, n) rather than reusing a single magic-number
+    threshold for significance.
+
+    Significance alone isn't enough either, though: at n~600-900 (typical
+    monthly sample size), the significance threshold is only r~0.06-0.08, so
+    a plain p<0.05 gate passed 89% of all candidates fleet-wide (median
+    r=0.12) -- "distinguishable from exactly zero" isn't the same as "a
+    correlation worth building a covariate model on". min_r adds a floor on
+    effect size itself (0.10 = Cohen's conventional "small effect" for a
+    correlation coefficient) on top of significance, so a candidate must
+    clear both bars to be eligible.
+
+    Disqualifies (sets LL to -inf) any candidate that fails either test.
+    Returns (eligible_LL_values, any_eligible: bool). If no candidate
+    qualifies, the caller should fall back to NONE rather than pick a
+    disqualified "best" -- returns all -inf in that case, so np.nanargmax
+    would misleadingly pick index 0; check any_eligible before using the
+    result.
+    """
+    out = LL_values.copy()
+    any_eligible = False
+    for i, CIname in enumerate(CI_list):
+        r, n = _get_raw_correlation(CI_dir, recordID, CIname, timescale, monthly_ci_dir)
+        n_use = n if n else n_obs
+        if r is None or n_use is None or n_use < 3:
+            print(f'  [min-corr] {CIname}: no correlation data found; excluding from selection.')
+            out[i] = -np.inf
+            continue
+        p = calculate_p_value(r, n_use)
+        if np.isnan(p) or p >= alpha:
+            print(f'  [min-corr] {CIname}: raw correlation r={r:.3f} (n={n_use:.0f}) not significant '
+                  f'(p={p:.3f} >= {alpha}) -- excluding from selection.')
+            out[i] = -np.inf
+        elif abs(r) < min_r:
+            print(f'  [min-corr] {CIname}: raw correlation r={r:.3f} (n={n_use:.0f}) is significant '
+                  f'(p={p:.3f}) but below the minimum effect size (|r|={abs(r):.3f} < {min_r}) '
+                  f'-- excluding from selection.')
+            out[i] = -np.inf
+        else:
+            any_eligible = True
+            print(f'  [min-corr] {CIname}: raw correlation r={r:.3f} (n={n_use:.0f}) significant '
+                  f'(p={p:.3f} < {alpha}) and clears the effect-size floor -- eligible.')
+    return out, any_eligible
+
+
+def _break_ll_ties_by_correlation(CI_list, LL_values, CI_dir, recordID, timescale, monthly_ci_dir):
+    """
+    Among candidates whose log-likelihood is statistically indistinguishable
+    from the LL-based winner, prefer whichever has the strongest raw
+    correlation instead of the marginally-higher LL.
+
+    Two models with the same parameter count differing by less than
+    chi2.ppf(0.95, df=1)/2 in log-likelihood aren't distinguishable by the
+    LRT (that's the same 3.84 critical value used elsewhere in this file,
+    just expressed as a raw LL gap instead of 2*deltaLL) -- picking between
+    them on LL alone is picking noise. Found at Toke Point (station
+    9440910): PDO beat RONI by only 0.73 LL (not significant), yet RONI's
+    raw correlation (r=0.179, lag 15mo) was 50% stronger than PDO's
+    (r=0.122, lag 0) -- PDO winning was an artifact of that statistical tie
+    being broken arbitrarily in log-likelihood's favor rather than by which
+    covariate actually has better independent evidence.
+
+    Only reorders within the tied group (by |raw correlation|, descending);
+    never overturns a genuinely-decisive LL margin. Returns a possibly
+    different best-index than np.nanargmax(LL_values) would give; the
+    original LL_values are left untouched (this only affects which index
+    gets returned as the winner, not the reported LL for any candidate).
+    """
+    if len(LL_values) < 2:
+        return int(np.nanargmax(LL_values))
+
+    ll_tie_margin = chi2.ppf(0.95, df=1) / 2  # ~1.92 LL units
+    ll_winner = int(np.nanargmax(LL_values))
+    best_ll = LL_values[ll_winner]
+
+    tied = [i for i in range(len(LL_values))
+            if np.isfinite(LL_values[i]) and (best_ll - LL_values[i]) < ll_tie_margin]
+    if len(tied) < 2:
+        return ll_winner
+
+    corrs = {}
+    for i in tied:
+        r, _ = _get_raw_correlation(CI_dir, recordID, CI_list[i], timescale, monthly_ci_dir)
+        corrs[i] = abs(r) if r is not None else -1.0
+
+    tiebreak_winner = max(tied, key=lambda i: corrs[i])
+    if tiebreak_winner != ll_winner:
+        print(f'  [tiebreak] {CI_list[ll_winner]} (LL={LL_values[ll_winner]:.2f}) and '
+              f'{CI_list[tiebreak_winner]} (LL={LL_values[tiebreak_winner]:.2f}) are statistically tied '
+              f'(within {ll_tie_margin:.2f} LL) -- preferring {CI_list[tiebreak_winner]} for its '
+              f'stronger raw correlation ({corrs[tiebreak_winner]:.3f} vs {corrs[ll_winner]:.3f}).')
+    return tiebreak_winner
+
+
 def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT, wcomp, SignifN, SignifNP, limits=None, timescale='monthly'):
     print('')
     print('****Running models with climate index...****')
@@ -1447,16 +1817,13 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     # Propagate tight tidal bounds from monthly model into covariate optimizations.
     # Without this the covariate re-optimization uses the original wide limits and
     # bN1/bN2/bP1/bP2 drift freely, undoing the phase/amplitude constraint.
+    # NOTE: the bounds themselves aren't built here -- they depend on this
+    # timescale's own year0 (for phase-correcting bN1/bN2/bP1/bP2 against the
+    # monthly source's year0, see _rephase_fixed_tidal_params), which isn't
+    # known until year0 comes back from prep_model_input_data inside the loop
+    # below. Only cache-clearing (which doesn't need year0) happens here.
     fixed_tidal = config.get('FIXED_TIDAL_PARAMS')
     if fixed_tidal:
-        limits = dict(limits)
-        _eps = 0.003
-        if fixed_tidal.get('has_nodal'):
-            limits['bN1'] = [fixed_tidal['bN1'] - _eps, fixed_tidal['bN1'] + _eps]
-            limits['bN2'] = [fixed_tidal['bN2'] - _eps, fixed_tidal['bN2'] + _eps]
-        if fixed_tidal.get('has_perigean'):
-            limits['bP1'] = [fixed_tidal['bP1'] - _eps, fixed_tidal['bP1'] + _eps]
-            limits['bP2'] = [fixed_tidal['bP2'] - _eps, fixed_tidal['bP2'] + _eps]
         print(f'  [fix-tidal] Propagating tight tidal bounds to all covariate models.')
         # Stale covariate cache files were fit with unconstrained tidal bounds and must
         # be deleted so the covariate step re-optimizes under the tight constraints.
@@ -1519,6 +1886,39 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
                      'sigma_MMA': mm.get('sigma_MMA'),
                      'error_calculation': config.get('ERROR_CALCULATION', True)}
 
+        if fixed_tidal and i == 0:
+            # Build the tight tidal bounds once (year0 is the same across
+            # covariates for a given station/timescale), using the phase
+            # rephased against this timescale's own year0.
+            #
+            # Also handles suppression (has_nodal/has_perigean False): pins
+            # bN1/bN2 (or bP1/bP2) to [-eps, eps] rather than leaving limits
+            # unset, which would silently fall back to the wide default bound
+            # (e.g. [-0.15, 0.15]) for this step even though the earlier
+            # tidal-selection steps (run_nodal_model etc.) correctly
+            # suppressed it -- found at Galveston Pier 21 (station 8771450):
+            # monthly had no nodal, the yearly log correctly printed
+            # "Suppressing nodal... bN1 in [-0.003, 0.003]" from those earlier
+            # steps, but the saved yearly best_params.json still had nodal
+            # active with bN1=0.046 (~15x the intended bound) because this
+            # covariate-testing step's limits never got the suppression bound
+            # in the first place.
+            _rephased = _rephase_fixed_tidal_params(fixed_tidal, modelInfo)
+            limits = dict(limits)
+            _eps = 0.003
+            if _rephased.get('has_nodal'):
+                limits['bN1'] = [_rephased['bN1'] - _eps, _rephased['bN1'] + _eps]
+                limits['bN2'] = [_rephased['bN2'] - _eps, _rephased['bN2'] + _eps]
+            else:
+                limits['bN1'] = [-_eps, _eps]
+                limits['bN2'] = [-_eps, _eps]
+            if _rephased.get('has_perigean'):
+                limits['bP1'] = [_rephased['bP1'] - _eps, _rephased['bP1'] + _eps]
+                limits['bP2'] = [_rephased['bP2'] - _eps, _rephased['bP2'] + _eps]
+            else:
+                limits['bP1'] = [-_eps, _eps]
+                limits['bP2'] = [-_eps, _eps]
+
         if mm.attrs.get('mma_trimmed'):
             print(f'  [MMA-coverage] {CIname}: refitting baseline on {len(mm)} months with real '
                   f'coverage (dropped {mm.attrs.get("mma_trimmed_n", 0)} fabricated/backfilled '
@@ -1544,8 +1944,26 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
         LL_values[i] = w_cvte1[0]  # stored as first element
         baseline_LL_values[i] = w_NP_effective[0]
 
+    # Restrict selection to covariates whose own raw correlation is
+    # statistically significant at this sample size -- otherwise log-likelihood
+    # comparison alone can pick a candidate with essentially zero real
+    # correlation just because it edges out equally-uninformative rivals by a
+    # small margin (found at Toke Point: PDO won with r=0.036 over RONI's
+    # r=0.179, by a LL margin of just 0.73). See _correlation_gate's docstring.
+    _monthly_ci_dir = config.get('MONTHLY_CI_DIR') if timescale == 'yearly' else None
+    gated_LL_values, _any_corr_eligible = _correlation_gate(
+        CI_list, LL_values, CI_dir, recordID, timescale, _monthly_ci_dir, n_obs)
+
     # Find the model with the best fit based on log-likelihood (all models have same # of parameters)
-    best_model = np.nanargmax(LL_values)  # Higher log-likelihood is better
+    # Use the ungated LL_values for indexing when nothing passed the correlation
+    # gate, purely so CI_list[best_model] below stays valid -- SignifCvte1_any
+    # is forced False in that case regardless of the LRT, so this "best_model"
+    # is never actually reported as a real covariate selection.
+    if _any_corr_eligible:
+        best_model = _break_ll_ties_by_correlation(
+            CI_list, gated_LL_values, CI_dir, recordID, timescale, _monthly_ci_dir)
+    else:
+        best_model = np.nanargmax(LL_values)
     best_LL = LL_values[best_model]
 
     # Check if the best covariate is significantly better than baseline.
@@ -1563,13 +1981,17 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     print(f'  dLL: {delta_LL_vs_baseline:.2f}')
     print(f'  LRT: {LRT_vs_baseline:.2f} (critical value: {critical_value:.2f})')
 
-    if LRT_vs_baseline > critical_value:
+    if not _any_corr_eligible:
+        SignifCvte1_any = False
+        print(f'  => No candidate covariate has a statistically significant raw correlation')
+        print(f'  => Will use baseline model without covariate')
+    elif LRT_vs_baseline > critical_value:
         SignifCvte1_any = True
         print(f'  => Best covariate IS significant (p < 0.05)')
     else:
         SignifCvte1_any = False
         print(f'  => Best covariate NOT significant (p >= 0.05)')
-        print(f'  => Will use baseline model without covariate')    
+        print(f'  => Will use baseline model without covariate')
     
     # Prepare comparison results for output
     comparison_results = {
@@ -1762,41 +2184,50 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
         save_model_to_netcdf(x_NPT,w_NPT_with_error,mio,modelName='Model_GEV_S_T_Cv_N.exe',savepath=savepath, modelInfo=modelInfo)
 
 
-    # now run CI models without nodal component
-    print('Running models with climate index without nodal component...')
-    x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)    # x_cvte1, w_cvte1, wcomp, Sig = run_covariate_in_location_model(x_T, w_T, w_T, ridString, False, False, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)    # run_covariate_in_scale_model(x_cvte1, w_cvte1, wcomp, ridString,Sig, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc)
-    # Test covariate against trend model (if trend significant) or seasonal model (if not)
-    if SignifTrend:
-        x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
-            x_T, w_T, w_T, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo, 
-            runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
-        )
-        comparison_base = 'trend'
+    # Explore a no-nodal covariate comparison ONLY when tidal params aren't being
+    # forced in from the monthly model. When fixed_tidal is set, nodal/perigean
+    # were already independently validated on ~12x more data and must stay in
+    # the final model regardless of what a tidal-free covariate comparison finds
+    # — dropping them here would silently override --fix-tidal-from-monthly.
+    if fixed_tidal:
+        print('\nSkipping no-nodal covariate comparison: tidal params are fixed from the '
+              'monthly model and must remain in the final model.')
     else:
-        # If trend not significant, compare covariate against seasonal model
-        # Expand x_s to include trend and covariate placeholders: [seasonal(3), trend(0), covariate(0,0)]
-        x_s_expanded = np.concatenate((x_s, [0, 0, 0]))
-        x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
-            x_s_expanded, w_s, w_s, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo, 
-            runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
-        )
-        comparison_base = 'seasonal'
+        print('Running models with climate index without nodal component...')
+        x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
+        x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)
+        # Test covariate against trend model (if trend significant) or seasonal model (if not)
+        if SignifTrend:
+            x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
+                x_T, w_T, w_T, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo,
+                runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
+            )
+            comparison_base = 'trend'
+        else:
+            # If trend not significant, compare covariate against seasonal model
+            # Expand x_s to include trend and covariate placeholders: [seasonal(3), trend(0), covariate(0,0)]
+            x_s_expanded = np.concatenate((x_s, [0, 0, 0]))
+            x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
+                x_s_expanded, w_s, w_s, ridString, SignifNP = False, dirs=dirs, modelInfo=modelInfo,
+                runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv',saveModel=True,nproc=nproc, limits=limits
+            )
+            comparison_base = 'seasonal'
 
-    print(f'\n*** Covariate Model WITHOUT Tidal Cycles ***')
-    print(f'   Base model: {comparison_base}')
-    print(f'   Covariate ({modelInfo["covariateName"]}) in location significant: {SignifCvte1_noNodal}')
-    print(f'   Model saved to: RL_muT_cv1.nc')
+        print(f'\n*** Covariate Model WITHOUT Tidal Cycles ***')
+        print(f'   Base model: {comparison_base}')
+        print(f'   Covariate ({modelInfo["covariateName"]}) in location significant: {SignifCvte1_noNodal}')
+        print(f'   Model saved to: RL_muT_cv1.nc')
 
-    # If the primary LRT (vs tidal baseline) failed but the no-nodal LRT (vs fresh
-    # trend baseline) passes, the covariate IS real — the primary failure was due to
-    # SCEUA stochasticity inflating the tidal baseline LL.  Update RL_best.nc.
-    if SignifCvte1_noNodal and not SignifCvte1_any:
-        print(f'\n  [fix] Primary LRT failed but no-nodal LRT passed.')
-        print(f'  [fix] Updating RL_best.nc with covariate model (trend + {modelInfo["covariateName"]}).')
-        run_best_model(x_cvte1, w_cvte1, w_cvte1.copy(), False, ridString, dirs, modelInfo,
-                       runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP',
-                       nproc=nproc, limits=limits)
+        # If the primary LRT (vs tidal baseline) failed but the no-nodal LRT (vs fresh
+        # trend baseline) passes, the covariate IS real — the primary failure was due to
+        # SCEUA stochasticity inflating the tidal baseline LL. Update RL_best.nc with
+        # the no-nodal result we just computed in memory (not a re-read from disk —
+        # cvte_location_params_<name>.json is shared with the tidal-inclusive test
+        # above and may hold that test's result instead of this one's).
+        if SignifCvte1_noNodal and not SignifCvte1_any:
+            print(f'\n  [fix] Primary LRT failed but no-nodal LRT passed.')
+            print(f'  [fix] Updating RL_best.nc with covariate model (trend + {modelInfo["covariateName"]}).')
+            save_best_model_from_memory(x_cvte1, w_cvte1, ridString, dirs, modelInfo, limits=limits)
 
     print('All models run successfully! Results save to ', model_output_dir)
     return STNDtoMHHW, station_name, year0, mm, magCvte1, SignifCvte1

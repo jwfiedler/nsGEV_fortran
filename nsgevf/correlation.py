@@ -37,6 +37,24 @@ def _locked_read(csv_path):
         f.close()
 
 
+def climate_indices_norm_filename(covariate_names):
+    """
+    Filename for the normalized-climate-indices CSV for a given covariate
+    set, e.g. ['ONI', 'AO', 'PDO'] -> 'climate_indices_norm_ao_oni_pdo.csv'.
+
+    Keyed by the (sorted, so order-independent) set of covariates rather than
+    a fixed name, because make_normed_climate_indices_csv normalizes each
+    index over the date window common to just that covariate set -- e.g. SAM
+    only starts in 1979 while ENSO indices go back to ~1950, so a station
+    using SAM needs a different (later-starting) normalization window than
+    one that doesn't. Different stations in the same parallel batch run can
+    have different (basin/hemisphere-restricted) covariate lists, so a fixed
+    shared filename would let concurrent workers race to overwrite each
+    other's file with the wrong window/columns.
+    """
+    return 'climate_indices_norm_' + '_'.join(sorted(c.lower() for c in covariate_names)) + '.csv'
+
+
 # ---------------------------------------------------------------------------
 # CSV persistence
 # ---------------------------------------------------------------------------
@@ -98,7 +116,7 @@ def calculate_p_value(r, n):
 # ---------------------------------------------------------------------------
 
 def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolate=True, period='M',
-                  monthly_ci_dir=None, min_corr=0.15):
+                  monthly_ci_dir=None, min_corr=0.15, covariate_names=None):
     """
     Retrieve and (optionally) lag-shift a normalized climate index to align
     with the monthly- or yearly-maxima dates.
@@ -108,10 +126,17 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     t_monthly_max : array-like of datetime
         Dates corresponding to the maxima (monthly or yearly).
     CI_dir : Path
-        Directory containing ``climate_indices_norm.csv`` (and, for the
-        monthly case, ``CI_correlation_results.csv``).
+        Directory containing the normalized-climate-indices CSV (and, for the
+        monthly case, ``CI_correlation_results.csv``) -- see covariate_names.
     CIname : str
         Column name of the climate index.
+    covariate_names : list of str or None
+        The full covariate set this run was configured with (config['COVARIATE']),
+        used to build the normalized-indices filename via
+        climate_indices_norm_filename -- see that function's docstring for why
+        it's keyed by the covariate set rather than fixed. Pass None to fall
+        back to the legacy fixed filename 'climate_indices_norm.csv' (e.g. for
+        standalone/notebook use where a single shared file is fine).
     recordID : int or None
         If provided, the lag is looked up from the correlation CSV and applied.
         Pass ``None`` to skip the lag (e.g. during the correlation search).
@@ -153,7 +178,8 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     lag : int
     """
     CI_dir = Path(CI_dir)
-    df = pd.read_csv(CI_dir / 'climate_indices_norm.csv', parse_dates=['time'])
+    norm_filename = climate_indices_norm_filename(covariate_names) if covariate_names else 'climate_indices_norm.csv'
+    df = pd.read_csv(CI_dir / norm_filename, parse_dates=['time'])
 
     # Which directory's correlation results supply the lag: for the yearly
     # case with monthly_ci_dir given, always defer to the monthly search.
@@ -225,7 +251,24 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     if interpolate:
         CI_aligned = CI_aligned.interpolate(method='linear', limit_direction='both')
 
-    return CI_aligned.to_numpy(), lag
+    # Detrend over this station's own window, on top of the global detrend
+    # already applied when climate_indices_norm.csv was built. The global
+    # detrend removes the index's overall secular trend across its full
+    # multi-decade record, but a given station's fitting window is often a
+    # much shorter slice of that -- a globally-flat series can still wander
+    # with its own local slope over just 20-40 years by chance (these are
+    # slow, autocorrelated indices), which would let the covariate re-absorb
+    # the GEV model's trend term the same way the pre-fix undetrended series
+    # did. Preserves the window's own mean (subtract the fitted line, add the
+    # mean back) so this only removes local trend, not the covariate's level.
+    CI_values = CI_aligned.to_numpy(dtype=float)
+    valid = ~np.isnan(CI_values)
+    if valid.sum() > 2:
+        idx = np.arange(len(CI_values))
+        slope, intercept = np.polyfit(idx[valid], CI_values[valid], 1)
+        CI_values = CI_values - (slope * idx + intercept) + CI_values[valid].mean()
+
+    return CI_values, lag
 
 
 def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='monthly',
@@ -316,7 +359,8 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
 # Lag-correlation analysis
 # ---------------------------------------------------------------------------
 
-def get_CI_correlationLag(mm, CI_dir, CIname, recordID=None, station_name=None, timescale='monthly'):
+def get_CI_correlationLag(mm, CI_dir, CIname, recordID=None, station_name=None, timescale='monthly',
+                          covariate_names=None):
     """
     Find the lag that maximizes |correlation| between maxima sea level and a
     climate index.
@@ -337,6 +381,10 @@ def get_CI_correlationLag(mm, CI_dir, CIname, recordID=None, station_name=None, 
     station_name : unused (kept for API compatibility)
     timescale : str
         ``'monthly'`` (default) or ``'yearly'``.
+    covariate_names : list of str or None
+        Full covariate set for this run; forwarded to get_covariate to select
+        the correct per-covariate-set normalized-indices file. See
+        get_covariate's docstring.
 
     Returns
     -------
@@ -352,9 +400,16 @@ def get_CI_correlationLag(mm, CI_dir, CIname, recordID=None, station_name=None, 
 
     # Always use raw unshifted CI for the correlation search
     CI, _ = get_covariate(mm['t_monthly_max'], CI_dir, CIname=CIname,
-                          recordID=None, interpolate=False, period=period)
+                          recordID=None, interpolate=False, period=period,
+                          covariate_names=covariate_names)
 
-    # Detrend CI over the record period
+    # Detrend CI over the record period. Belt-and-suspenders: build_climate_indices.py
+    # already detrends each index before writing climate_indices_norm.csv (so the
+    # correlation search here and the actual GEV fit in get_covariate/prep_model_input_data
+    # see the same detrended series -- they used to disagree, letting a
+    # trend-confounded covariate like PDO or TNA look non-significant in this search
+    # but still "win" the full model fit). Kept here too in case CI_dir points at an
+    # older, not-yet-detrended climate_indices_norm.csv.
     valid = ~np.isnan(CI)
     if valid.sum() > 2:
         CI = CI.copy()

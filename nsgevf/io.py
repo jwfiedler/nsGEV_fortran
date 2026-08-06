@@ -16,6 +16,30 @@ from pathlib import Path
 from datetime import datetime
 
 
+def mask_flagged_tsunamis(sea_level_series, recordID, flagged_csv_path, window_hours=36):
+    """
+    Drop timestamps around known tsunami spikes for this station from a
+    time-indexed sea-level DataArray, using a report produced by
+    nsgevf.tsunami_detect (station_id, peak_time columns). No-ops if the
+    file doesn't exist or has no rows for this station.
+    """
+    flagged_csv_path = Path(flagged_csv_path)
+    if not flagged_csv_path.exists():
+        return sea_level_series
+
+    flagged = pd.read_csv(flagged_csv_path, parse_dates=['peak_time'])
+    flagged = flagged[flagged['station_id'].astype(str) == str(recordID)]
+    if flagged.empty:
+        return sea_level_series
+
+    half = pd.Timedelta(hours=window_hours)
+    for peak_time in flagged['peak_time']:
+        lo, hi = peak_time - half, peak_time + half
+        sea_level_series = sea_level_series.where(
+            ~((sea_level_series['time'] >= lo) & (sea_level_series['time'] <= hi)), drop=True)
+    return sea_level_series
+
+
 # ---------------------------------------------------------------------------
 # Warning formatting
 # ---------------------------------------------------------------------------
@@ -503,10 +527,14 @@ def get_monthly_max_time_series(recordID, rsl_hourly, config=None):
     # ---- Common processing ----
     sea_level_series = sea_level_series.sel(time=slice('1950', '2025'))
     sea_level_series = sea_level_series.dropna('time')
+    flagged_csv = (config or {}).get('FLAGGED_TSUNAMIS_CSV')
+    if flagged_csv:
+        sea_level_series = mask_flagged_tsunamis(sea_level_series, recordID, flagged_csv)
 
     monthly_max = sea_level_series.resample(time='1ME').max().squeeze()
     t_monthly_max = sea_level_series.resample(time='1ME').map(lambda x: x.idxmax(dim='time'))
     t_monthly_max['time'] = pd.to_datetime(t_monthly_max.values)
+    hourly_count = sea_level_series.resample(time='1ME').count().squeeze()
 
     t_yearDay = (t_monthly_max['time'].dt.dayofyear
                  + t_monthly_max['time'].dt.hour / 24
@@ -519,13 +547,18 @@ def get_monthly_max_time_series(recordID, rsl_hourly, config=None):
     monthly_max = np.array(monthly_max)
     t_monthly_max = np.array(t_monthly_max)
     t_year = np.array(t_year)
+    hourly_count = np.array(hourly_count)
 
     t = (t_year - t_year[0]) + t_yearDay / 366
 
-    # Remove spuriously low monthly maxima
-    mean_mm = np.nanmean(monthly_max)
-    std_mm = np.nanstd(monthly_max)
-    mask = monthly_max >= (mean_mm - 3 * std_mm)
+    # Drop months with too little hourly coverage to trust their maximum
+    # (e.g. instrument gaps) -- a direct data-completeness check rather than
+    # inferring "bad month" from how extreme the value is relative to a
+    # mean/std that shifts depending on unrelated filtering (e.g. tsunami
+    # exclusion) applied upstream.
+    days_in_month = pd.to_datetime(t_monthly_max).days_in_month.values
+    expected_hours = days_in_month * 24
+    mask = hourly_count >= (0.5 * expected_hours)
     t = t[mask]
     monthly_max = monthly_max[mask]
     t_monthly_max = t_monthly_max[mask]
@@ -597,10 +630,14 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     # ---- Common processing ----
     sea_level_series = sea_level_series.sel(time=slice('1949-10', '2025'))
     sea_level_series = sea_level_series.dropna('time')
+    flagged_csv = (config or {}).get('FLAGGED_TSUNAMIS_CSV')
+    if flagged_csv:
+        sea_level_series = mask_flagged_tsunamis(sea_level_series, recordID, flagged_csv)
 
     yearly_max = sea_level_series.resample(time='YE-SEP').max().squeeze()
     t_yearly_max = sea_level_series.resample(time='YE-SEP').map(lambda x: x.idxmax(dim='time'))
     t_yearly_max['time'] = pd.to_datetime(t_yearly_max.values)
+    hourly_count = sea_level_series.resample(time='YE-SEP').count().squeeze()
 
     t_year = t_yearly_max['time'].dt.year
     t_month = t_yearly_max['time'].dt.month
@@ -609,6 +646,7 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     t_yearly_max = np.array(t_yearly_max)
     t_year = np.array(t_year)
     t_month = np.array(t_month)
+    hourly_count = np.array(hourly_count)
 
     # Use water-year label (Oct–Sep) so t aligns with the YE-SEP resampling blocks
     # and with the RL_best.nc Year axis.  Events in Oct–Dec belong to the next year.
@@ -616,10 +654,11 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     year0 = int(water_year[0])
     t = (water_year - water_year[0]).astype(float)
 
-    # Remove spuriously low yearly maxima
-    mean_ym = np.nanmean(yearly_max)
-    std_ym = np.nanstd(yearly_max)
-    mask = yearly_max >= (mean_ym - 3 * std_ym)
+    # Drop water years with too little hourly coverage to trust their maximum
+    # -- a direct data-completeness check (see get_monthly_max_time_series for
+    # the rationale) rather than a mean/std threshold that shifts depending on
+    # unrelated filtering (e.g. tsunami exclusion) applied upstream.
+    mask = hourly_count >= (0.5 * 365 * 24)
     t = t[mask]
     yearly_max = yearly_max[mask]
     t_yearly_max = t_yearly_max[mask]

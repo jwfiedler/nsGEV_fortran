@@ -8,7 +8,7 @@ import xarray as xr
 from .models import run_CI_models, run_noClimateIndex_models
 from .stats import adjust_w_for_plotting
 from .io import make_directories, make_directoryDict, get_monthly_max_time_series, get_yearly_max_time_series
-from .correlation import upsert_correlation_results, get_CI_correlationLag
+from .correlation import upsert_correlation_results, get_CI_correlationLag, climate_indices_norm_filename
 from .plotting import plotTimeDependentReturnValue, plotExtremeSeasonality
 
 
@@ -65,7 +65,7 @@ def get_correlation_lag_csv(rsl_hourly, climateIndex, CI_dir, config, x_NPT, w_N
     mm_mu['monthly_max'] = mm['monthly_max'] - mut
 
     for CIname in climateIndex:
-        rmax, lag, p_value, plot_data = get_CI_correlationLag(mm_mu, CI_dir, CIname, recordID=recordID, station_name=station_name, timescale=timescale)
+        rmax, lag, p_value, plot_data = get_CI_correlationLag(mm_mu, CI_dir, CIname, recordID=recordID, station_name=station_name, timescale=timescale, covariate_names=climateIndex)
         results.append({
             'climateIndex': CIname,
             'max_corr': rmax,
@@ -157,6 +157,14 @@ def make_normed_climate_indices_csv(config, dirs):
     before normalization.  All indices are trimmed to their common date overlap
     so that each is normalized over the same period and statistics are
     comparable across indices.
+
+    Writes to a per-covariate-set filename (see climate_indices_norm_filename)
+    rather than a fixed 'climate_indices_norm.csv', because config['COVARIATE']
+    (and therefore the correct normalization window -- indices differ in how
+    far back their data goes) can differ per station, and dirs['CI_dir'] is a
+    single shared directory across a parallel batch run. A fixed shared
+    filename would let concurrent workers race to overwrite each other's file
+    with a different column set / window.
     """
     SENTINELS = [-9999, -9999.0, -999.9, -999, -999.0, -99, -99.0]
 
@@ -184,7 +192,8 @@ def make_normed_climate_indices_csv(config, dirs):
     # Normalize over the common window
     climate_indices = (climate_indices - climate_indices.mean()) / climate_indices.std()
 
-    climate_indices.to_csv(dirs['CI_dir'] / 'climate_indices_norm.csv')
+    filename = climate_indices_norm_filename(config['COVARIATE'])
+    climate_indices.to_csv(dirs['CI_dir'] / filename)
 
 
 def runGEVsceua(configFile):
