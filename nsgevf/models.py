@@ -186,8 +186,8 @@ def check_parameter_limits(w, limits):
         ValueError if any parameter is at its limit
 
     """
-    for j, param_name in enumerate(['b0', 'a0', 'g0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 
-                                   'bLT', 'bCI', 'cCI', 'bN1', 'bN2', 'bP1', 'bP2'][:len(w)-1]):
+    for j, param_name in enumerate(['b0', 'a0', 'g0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6',
+                                   'bLT', 'bCI', 'cCI', 'bN1', 'bN2', 'bP1', 'bP2', 'a1', 'a2'][:len(w)-1]):
         if param_name in limits:
             limits_for_param = limits[param_name]
             if abs(w[j+1] - limits_for_param[0]) < 1e-6 or abs(w[j+1] - limits_for_param[1]) < 1e-6:
@@ -195,13 +195,13 @@ def check_parameter_limits(w, limits):
 
 def ensure_cromo_flags(x):
     x = np.asarray(x, dtype=int).copy()
-    if x.size == 8:
+    if x.size == 9:
         return x
-    if x.size < 8: #<--Pad with zeros to ensure it has 8 components (to include all components for the model, even if some are inactive)
-        x2 = np.zeros(8, dtype=int)
+    if x.size < 9: #<--Pad with zeros to ensure it has 9 components (to include all components for the model, even if some are inactive)
+        x2 = np.zeros(9, dtype=int)
         x2[:x.size] = x
         return x2
-    raise ValueError(f"Expected x of length 8 (or shorter), got {x.size}")
+    raise ValueError(f"Expected x of length 9 (or shorter), got {x.size}")
 
 
 def load_model_json(path):
@@ -387,13 +387,106 @@ def run_seasonal_model(ridString, dirs, runWithoutModel=False, modelType='GEV_Se
 
     return x_s, w_s
 
+## Seasonal cycle in scale
+def run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_Sscale', nproc=1, limits=None, timescale='monthly'):
+    """
+    Test whether an annual seasonal cycle in the scale parameter (psi = a0 +
+    a1*cos(2*pi*t) + a2*sin(2*pi*t) + ...) improves the fit over the
+    location-seasonal-only baseline, via LRT.
+
+    Positioned right after run_seasonal_model and before every other stage
+    (trend, nodal, perigean, covariate) so that later stages' comparisons
+    are made against a baseline that already accounts for scale's seasonal
+    structure, mirroring how location's own seasonality is settled first --
+    added because monthly-maxima residuals showed ~2-2.5x higher standard
+    deviation in winter vs. summer months at multiple stations (a real,
+    physically-expected winter-storm-season signal), which the scale
+    parameter previously had no way to represent (psi was a bare constant
+    plus an optional covariate term).
+
+    x_s is location's 3-element seasonal chromosome (unchanged, always
+    exactly [b1/b2, b3/b4, b5/b6] flags) -- this function does NOT fold the
+    scale-seasonal decision into x_s, since every downstream builder
+    (run_long_term_trend_model, run_nodal_model, etc.) concatenates fixed
+    suffixes onto x_s and assumes it stays 3 elements. Instead this returns
+    has_seasonal_scale (bool) and the model's own x/w (9-element chromosome,
+    single-purpose for this test) so the caller can carry the decision
+    forward as a fixed-bounds override, the same pattern already used for
+    _fix_nodal/_fix_trend/fixed_tidal_params -- see run_CI_models' handling
+    of fixed_tidal for a1/a2 handled the same way.
+
+    Skipped entirely for yearly timescale: yearly has one block maximum per
+    year, so there's no within-year seasonal structure in variance to model
+    (same reasoning run_seasonal_model already uses to skip location
+    seasonality at yearly resolution).
+    """
+    print("\nRunning seasonal-in-scale model selection...")
+    model_output_dir = Path(dirs['model_output_dir'])
+    run_dir = Path(dirs['run_dir'])
+
+    if timescale == 'yearly':
+        print("  Yearly timescale: skipping seasonal-in-scale selection (no within-year variance to model).")
+        return False, None, None
+
+    x_ss = np.concatenate((x_s, [0, 0, 0, 0, 0, 1]))  # [seasonal(3), trend, bCI, cCI, nodal, perigean, scale-seasonal]
+
+    _cache = model_output_dir / ridString / 'seasonal_scale_params.json'
+    if _cache.exists():
+        print("Loading existing seasonal-scale model from disk...")
+        w_ss, x_ss, mio, standard_error = load_model_json(_cache)
+    else:
+        w_ss, mio, standard_error = run_fitness(x_ss, dirs, nproc, limits=limits, calculate_uncertainty=True)
+        check_parameter_limits(w_ss, limits)
+        savepath = model_output_dir / ridString / 'seasonal_scale_params.json'
+        save_model_json(savepath, w_ss, x_ss, mio, standard_error)
+
+    diffe = w_ss[0] - w_s[0]  # complex (seasonal-scale) minus simple (seasonal-only), both LL
+    p = len(w_ss) - len(w_s)
+    if diffe > 0:
+        pvalue = 1 - chi2.cdf(2 * diffe, p)
+    else:
+        pvalue = 1.0
+
+    if pvalue < 0.05:
+        has_seasonal_scale = True
+        print(f'Adding seasonal cycle in scale is significant at the 95% level! p-value: {pvalue:.2f}')
+    else:
+        has_seasonal_scale = False
+        print(f'Adding seasonal cycle in scale is not significant at the 95% level! p-value: {pvalue:.2f}')
+
+    return has_seasonal_scale, x_ss, w_ss
+
+
 ## Long-term trend model
-def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T', nproc=1, limits=None, fixed_trend_params=None):
+def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T', nproc=1, limits=None, fixed_trend_params=None, fixed_seasonal_scale=None):
     print("\nRunning long-term trend model selection...")
-    x_T = np.concatenate((x_s, [1, 0, 0]))  # Long-term Trend flags: [seasonal(3), trend(1), covariate(2)]
+    _ss_flag = 1 if (fixed_seasonal_scale is not None and fixed_seasonal_scale[0]) else 0
+    x_T = np.concatenate((x_s, [1, 0, 0, 0, 0, _ss_flag]))  # [seasonal(3), trend(1), covariate(2), nodal, perigean, scale-seasonal]
 
     model_output_dir = Path(dirs['model_output_dir'])
     run_dir = Path(dirs['run_dir'])
+
+    # Pin a1/a2 to the value/suppression decided by run_seasonal_scale_model,
+    # same pattern as fixed_trend_params/fixed_tidal_params pinning bLT/nodal/
+    # perigean once decided -- every later stage's LRT comparison should be
+    # made against a baseline with scale-seasonality already settled, not
+    # re-litigate it at every step. When scale-seasonality WAS selected, the
+    # LRT baseline (w_s) must also be swapped for w_ss_fit (which already
+    # includes a1/a2): otherwise the trend-vs-baseline degrees-of-freedom
+    # count would include a1/a2 as if they were newly being tested here too,
+    # inflating p and biasing the LRT p-value.
+    if fixed_seasonal_scale is not None:
+        has_ss, x_ss_fit, w_ss_fit = fixed_seasonal_scale
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        if has_ss:
+            _a1, _a2 = w_ss_fit[-2], w_ss_fit[-1]
+            limits['a1'] = [_a1 - _eps, _a1 + _eps]
+            limits['a2'] = [_a2 - _eps, _a2 + _eps]
+            w_s = w_ss_fit
+        else:
+            limits['a1'] = [-_eps, _eps]
+            limits['a2'] = [-_eps, _eps]
 
     # Narrow trend bounds if fixing from monthly model — with only ~30-75 annual
     # block maxima, bLT is weakly identified and prone to hitting the LIMITS
@@ -474,16 +567,27 @@ def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutMo
     # The trend in the location parameter is: d/dt[b0 * exp(bLT * t)] = b0 * bLT * exp(bLT * t)
     # For small bLT, this approximates to b0 * bLT per unit time
     if len(w_T) >= 2 and len(x_T) > 3 and x_T[3] == 1:  # Check if trend is active
-        # Parameter mapping: w_T[0] = log-likelihood, w_T[1] = b0, w_T[2] = a0, w_T[-1] = bLT
+        # bLT's position in the compact w vector depends on which earlier
+        # flags (seasonal, and now scale-seasonal) are active -- it's no
+        # longer safe to assume it's the last element now that a1/a2 (flag
+        # index 8) can follow it. Use the shared _PARAM_SEQUENCE walk (same
+        # one _compact_param_index_map in analysis.py uses) to find it.
+        _idx = 4
+        for _flag_idx, _names in _PARAM_SEQUENCE:
+            if _flag_idx < len(x_T) and x_T[_flag_idx]:
+                if 'bLT' in _names:
+                    break
+                _idx += len(_names)
+        bLT_idx = _idx
         b0 = w_T[1]  # Base location parameter (first parameter after log-likelihood)
-        bLT = w_T[-1]  # Long-term trend coefficient (last parameter)
+        bLT = w_T[bLT_idx]  # Long-term trend coefficient
         trend_rate = b0 * bLT * 1000  # Convert to mm/year
-        
+
         # Standard error calculation
         if len(standard_error) >= len(w_T):
             # Propagate uncertainty: δ(a*b) ≈ |b|*δa + |a|*δb for small errors
             b0_se = standard_error[1]  # Base location parameter error
-            bLT_se = standard_error[-1]  # Trend parameter error
+            bLT_se = standard_error[bLT_idx - 1]  # standard_error excludes the leading LL slot
             trend_se = abs(bLT) * b0_se * 1000 + abs(b0) * bLT_se * 1000
         else:
             trend_se = 0
@@ -576,7 +680,7 @@ def _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo):
 
 
 ## Nodal cycle model
-def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_N', nproc=1, limits=None, fixed_tidal_params=None):
+def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_N', nproc=1, limits=None, fixed_tidal_params=None, fixed_seasonal_scale=None):
     print("\nRunning nodal cycle model selection...")
     fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
@@ -599,14 +703,36 @@ def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo,
         limits['bN2'] = [-_eps, _eps]
         print(f'  [fix-tidal] Suppressing nodal (not selected in monthly): bN1 in {limits["bN1"]}, bN2 in {limits["bN2"]}')
 
+    # Pin a1/a2 the same way as run_long_term_trend_model -- see that function's
+    # comment for why the LRT baseline must also be swapped when scale-seasonality
+    # was selected (both wcomp branches below use this fixed-up w_s/w_T).
+    _has_ss = False
+    if fixed_seasonal_scale is not None:
+        _has_ss, x_ss_fit, w_ss_fit = fixed_seasonal_scale
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        if _has_ss:
+            _a1, _a2 = w_ss_fit[-2], w_ss_fit[-1]
+            limits['a1'] = [_a1 - _eps, _a1 + _eps]
+            limits['a2'] = [_a2 - _eps, _a2 + _eps]
+        else:
+            limits['a1'] = [-_eps, _eps]
+            limits['a2'] = [-_eps, _eps]
+
     ## Nodal cycle model
+    # x_T is already 9-element [seasonal(3), trend, bCI, cCI, nodal, perigean,
+    # scale-seasonal] as of run_long_term_trend_model -- set nodal's flag (index
+    # 6) in place rather than appending, which would add a 10th element instead
+    # of turning nodal on.
     if SignifTrend == True:
-        x_N=np.append(x_T , [1]) #Do not include covariate in this model, Add nodal=1
+        x_N = np.array(x_T).copy()
+        x_N[6] = 1
         wcomp=w_T.copy()
         print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
     else:
-        x_N=np.append(x_s,[0, 0, 0, 1]) # Do not include covariate in this model, add nodal=1
-        wcomp=w_s.copy()
+        _ss_flag = 1 if _has_ss else 0
+        x_N=np.concatenate((x_s,[0, 0, 0, 1, 0, _ss_flag])) # [trend=0, bCI=0, cCI=0, nodal=1, perigean=0, scale-seasonal]
+        wcomp = w_ss_fit if _has_ss else w_s.copy()
 
     # Check if the results are already saved; always re-run when tidal params are fixed
     # (the cache may have been computed with unconstrained bounds)
@@ -661,6 +787,9 @@ def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo,
         if SignifTrend:
             source_file = model_output_dir / ridString / "trend_params.json"
             fallback_x = x_T
+        elif _has_ss:
+            source_file = model_output_dir / ridString / "seasonal_scale_params.json"
+            fallback_x = x_ss_fit
         else:
             source_file = model_output_dir / ridString / "seasonal_params.json"
             fallback_x = x_s
@@ -744,7 +873,7 @@ def run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo,
     return x_N, w_N, wcomp, SignifN
 
 
-def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
+def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None, fixed_seasonal_scale=None):
     print("\nRunning perigean cycle model selection...")
     fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
@@ -767,14 +896,35 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
         limits['bP2'] = [-_eps, _eps]
         print(f'  [fix-tidal] Suppressing perigean (not selected in monthly): bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
 
+    # Pin a1/a2 -- see run_long_term_trend_model's comment for why the LRT
+    # baseline must also be swapped when scale-seasonality was selected.
+    _has_ss = False
+    if fixed_seasonal_scale is not None:
+        _has_ss, x_ss_fit, w_ss_fit = fixed_seasonal_scale
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        if _has_ss:
+            _a1, _a2 = w_ss_fit[-2], w_ss_fit[-1]
+            limits['a1'] = [_a1 - _eps, _a1 + _eps]
+            limits['a2'] = [_a2 - _eps, _a2 + _eps]
+        else:
+            limits['a1'] = [-_eps, _eps]
+            limits['a2'] = [-_eps, _eps]
+
     ## Perigean cycle model
+    # x_T is already 9-element [seasonal(3), trend, bCI, cCI, nodal, perigean,
+    # scale-seasonal] -- set perigean's flag (index 7) in place rather than
+    # appending, which would add extra trailing elements instead of turning
+    # perigean on (same class of bug as run_nodal_model's x_T append).
     if SignifTrend == True:
-        x_P=np.append(x_T , [0,1]) #Do not include covariate in this model, Add nodal=0, perigean=1
+        x_P = np.array(x_T).copy()
+        x_P[7] = 1
         wcomp=w_T.copy()
-        print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
+        print('The trend is significant! \nInclude long-term trend and perigean cycle in final model.')
     else:
-        x_P=np.append(x_s,[0, 0, 0, 0, 1]) # Do not include covariate in this model, add nodal=0, perigean=1
-        wcomp=w_s.copy()
+        _ss_flag = 1 if _has_ss else 0
+        x_P=np.concatenate((x_s,[0, 0, 0, 0, 1, _ss_flag])) # [trend=0, bCI=0, cCI=0, nodal=0, perigean=1, scale-seasonal]
+        wcomp = w_ss_fit if _has_ss else w_s.copy()
 
     # Check if the results are already saved; always re-run when tidal params are fixed
     _perigean_cache = model_output_dir / ridString / 'perigean_params.json'
@@ -801,10 +951,12 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
             print(f"    Reverting to comparison model parameters instead of storing invalid results.")
             # Use comparison model parameters instead (either trend or seasonal)
             w_P = wcomp.copy()
-            x_P[-1] = 0  # Turn off perigean flag
+            x_P[7] = 0  # Turn off perigean flag (index 7, not necessarily the last element -- see note above)
             # Load comparison model's mio and standard_error
             if SignifTrend:
                 comp_file = model_output_dir / ridString / 'trend_params.json'
+            elif _has_ss:
+                comp_file = model_output_dir / ridString / 'seasonal_scale_params.json'
             else:
                 comp_file = model_output_dir / ridString / 'seasonal_params.json'
             
@@ -851,11 +1003,14 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
 
     if not SignifP:
         # Perigean cycle not significant - revert to the comparison model instead of re-running optimization
-        x_P[-1] = 0  # Set the perigean component flag to zero
+        # Set perigean's flag (index 7) explicitly rather than x_P[-1] -- with
+        # scale-seasonal (index 8) now potentially the true last element,
+        # x_P[-1] would zero the wrong flag.
+        x_P[7] = 0
         w_P = wcomp.copy()  # Use the previous (comparison) model results
-        
+
         # We need to get the mio and standard_error from the comparison model
-        # The comparison model (wcomp) corresponds to either trend or seasonal model
+        # The comparison model (wcomp) corresponds to either trend, seasonal-scale, or seasonal model
         if SignifTrend:
             # Load trend model results for mio and standard_error
             trend_file = model_output_dir / ridString / 'trend_params.json'
@@ -868,8 +1023,18 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
                 # Fallback: compute from current results (shouldn't happen in normal workflow)
                 mio = np.eye(len(w_P)-1)  # Identity matrix as fallback
                 standard_error = np.zeros(len(w_P)-1)
+        elif _has_ss:
+            seasonal_scale_file = model_output_dir / ridString / 'seasonal_scale_params.json'
+            if seasonal_scale_file.exists():
+                with open(seasonal_scale_file, 'r') as f:
+                    ss_data = json.load(f)
+                    mio = load_mio_from_dict(ss_data, len(w_P)-1)
+                    standard_error = np.array(ss_data['standard_error'])
+            else:
+                mio = np.eye(len(w_P)-1)
+                standard_error = np.zeros(len(w_P)-1)
         else:
-            # Load seasonal model results for mio and standard_error  
+            # Load seasonal model results for mio and standard_error
             seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
             if seasonal_file.exists():
                 with open(seasonal_file, 'r') as f:
@@ -880,7 +1045,7 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
                 # Fallback: compute from current results
                 mio = np.eye(len(w_P)-1)  # Identity matrix as fallback
                 standard_error = np.zeros(len(w_P)-1)
-                
+
         print('Perigean cycle is not significant! \nUsing previous comparison model results (no re-optimization needed).\n New x_P is: ', x_P)
 
 
@@ -899,7 +1064,7 @@ def run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelIn
 
     return x_P, w_P, wcomp, SignifP
 
-def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None):
+def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_S_T_P', nproc=1, limits=None, fixed_tidal_params=None, fixed_seasonal_scale=None):
     print("\nRunning perigean and nodal (combined) cycle model selection...")
     fixed_tidal_params = _rephase_fixed_tidal_params(fixed_tidal_params, modelInfo)
     model_output_dir = Path(dirs['model_output_dir'])
@@ -931,14 +1096,35 @@ def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, m
             limits['bP2'] = [-_eps, _eps]
             print(f'  [fix-tidal] Combined: suppressing perigean (not in monthly): bP1 in {limits["bP1"]}, bP2 in {limits["bP2"]}')
 
+    # Pin a1/a2 -- see run_long_term_trend_model's comment for why the LRT
+    # baseline must also be swapped when scale-seasonality was selected.
+    _has_ss = False
+    if fixed_seasonal_scale is not None:
+        _has_ss, x_ss_fit, w_ss_fit = fixed_seasonal_scale
+        limits = dict(limits) if limits else {}
+        _eps = 0.003
+        if _has_ss:
+            _a1, _a2 = w_ss_fit[-2], w_ss_fit[-1]
+            limits['a1'] = [_a1 - _eps, _a1 + _eps]
+            limits['a2'] = [_a2 - _eps, _a2 + _eps]
+        else:
+            limits['a1'] = [-_eps, _eps]
+            limits['a2'] = [-_eps, _eps]
+
     ## Nodal+Perigean combined model
+    # x_T is already 9-element -- set nodal (index 6) and perigean (index 7)
+    # flags in place rather than appending (same class of bug as
+    # run_nodal_model/run_perigean_model's x_T appends).
     if SignifTrend == True:
-        x_NP=np.append(x_T , [1,1]) #Do not include covariate in this model, Add nodal=1, perigean=1
+        x_NP = np.array(x_T).copy()
+        x_NP[6] = 1
+        x_NP[7] = 1
         wcomp=w_T.copy()
         print('The trend is significant! \nInclude long-term trend and nodal cycle in final model.')
     else:
-        x_NP=np.append(x_s,[0, 0, 0, 1, 1]) # Do not include covariate in this model, add nodal=1, perigean=1
-        wcomp=w_s.copy()
+        _ss_flag = 1 if _has_ss else 0
+        x_NP=np.concatenate((x_s,[0, 0, 0, 1, 1, _ss_flag])) # [trend=0, bCI=0, cCI=0, nodal=1, perigean=1, scale-seasonal]
+        wcomp = w_ss_fit if _has_ss else w_s.copy()
 
     # Check if the results are already saved; always re-run when tidal params are fixed
     _np_cache = model_output_dir / ridString / 'perigean_nodal_params.json'
@@ -994,11 +1180,16 @@ def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, m
 
     if not SignifNP:
         # Perigean+Nodal cycles not significant - revert to the comparison model
-        x_NP[-2:] = 0  # Set the perigean and nodal component flag to zero
+        # Set nodal/perigean flags explicitly (indices 6,7) rather than
+        # x_NP[-2:] -- with scale-seasonal (index 8) now potentially the true
+        # last element, x_NP[-2:] would zero perigean+scale-seasonal instead
+        # of nodal+perigean.
+        x_NP[6] = 0
+        x_NP[7] = 0
         w_NP = wcomp.copy()  # Use the previous (comparison) model results
-        
+
         # We need to get the mio and standard_error from the comparison model
-        # The comparison model (wcomp) corresponds to either trend or seasonal model
+        # The comparison model (wcomp) corresponds to either trend, seasonal-scale, or seasonal model
         if SignifTrend:
             # Load trend model results for mio and standard_error
             trend_file = model_output_dir / ridString / 'trend_params.json'
@@ -1011,8 +1202,18 @@ def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, m
                 # Fallback: compute from current results (shouldn't happen in normal workflow)
                 mio = np.eye(len(w_NP)-1)  # Identity matrix as fallback
                 standard_error = np.zeros(len(w_NP)-1)
+        elif _has_ss:
+            seasonal_scale_file = model_output_dir / ridString / 'seasonal_scale_params.json'
+            if seasonal_scale_file.exists():
+                with open(seasonal_scale_file, 'r') as f:
+                    ss_data = json.load(f)
+                    mio = load_mio_from_dict(ss_data, len(w_NP)-1)
+                    standard_error = np.array(ss_data['standard_error'])
+            else:
+                mio = np.eye(len(w_NP)-1)
+                standard_error = np.zeros(len(w_NP)-1)
         else:
-            # Load seasonal model results for mio and standard_error  
+            # Load seasonal model results for mio and standard_error
             seasonal_file = model_output_dir / ridString / 'seasonal_params.json'
             if seasonal_file.exists():
                 with open(seasonal_file, 'r') as f:
@@ -1023,7 +1224,7 @@ def run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, m
                 # Fallback: compute from current results
                 mio = np.eye(len(w_NP)-1)  # Identity matrix as fallback
                 standard_error = np.zeros(len(w_NP)-1)
-                
+
         print('Perigean and Nodal cycle is not significant! \nUsing previous comparison model results (no re-optimization needed).\n New x_NP is: ', x_NP)
 
 
@@ -1513,14 +1714,15 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
     if fixed_tidal:
         print(f'\n  [fix-tidal] Fixed tidal params from monthly model: {fixed_tidal}')
 
-    # Run the basic models for seasonal, trend and nodal and perigean cycle
+    # Run the basic models for seasonal, seasonal-in-scale, trend, and nodal/perigean cycle
     x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)
+    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
 
     # Run nodal and perigean models, using previous results for comparison
-    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
-    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
-    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal)
+    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_tidal_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
+    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
+    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_tidal_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
 
     # Pick the best tidal model based on AIC
     tidal_models = {
@@ -2184,7 +2386,8 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     else:
         print('Running models with climate index without nodal component...')
         x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-        x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal)
+        fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+        x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
         # Test covariate against trend model (if trend significant) or seasonal model (if not)
         if SignifTrend:
             x_cvte1, w_cvte1, wcomp, SignifCvte1_noNodal = run_covariate_in_location_model(
@@ -2241,12 +2444,13 @@ def run_all_models(rsl_xr, recordID, runWithoutModel, dirs, config, ReturnPeriod
                  'sigma_MMA': mm.get('sigma_MMA'),
                  'error_calculation': config.get('ERROR_CALCULATION', True)}
 
-    # Run the basic models for seasonal, trend and nodal cycle
+    # Run the basic models for seasonal, seasonal-in-scale, trend and nodal cycle
     x_s, w_s = run_seasonal_model(ridString, dirs, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', timescale=timescale)
-    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc)
-    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc)
-    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc)
-    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc)
+    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+    x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
+    x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
+    x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
+    x_NP, w_NP, wcompNP, SignifNP = run_perigean_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
     
     # Pick the best tidal model based on AIC
     tidal_models = {

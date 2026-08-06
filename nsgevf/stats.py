@@ -14,10 +14,10 @@ from scipy.optimize import brentq
 
 def adjust_w_for_plotting(x, w, return_mapping=False):
     """
-    Expand the compact parameter vector ``w`` into a fixed 16-element vector
+    Expand the compact parameter vector ``w`` into a fixed 18-element vector
     based on the active-component flags in ``x``.
 
-    The 16-element layout is:
+    The 18-element layout is:
       [0-2]  b0, a0, xi          (always present)
       [3-4]  b1, b2              (annual seasonal, if x[0])
       [5-6]  b3, b4              (semi-annual, if x[1])
@@ -27,14 +27,20 @@ def adjust_w_for_plotting(x, w, return_mapping=False):
       [11]   cCI                 (covariate in scale, if x[5])
       [12-13] bN1, bN2           (nodal cycle, if x[6])
       [14-15] bP1, bP2           (perigean cycle, if x[7])
+      [16-17] a1, a2             (annual seasonal in scale, if x[8])
+
+    Accepts either an 8-element ``x`` (older saved models, predating the
+    scale-seasonal term) or a 9-element ``x`` -- the 8-element case is
+    padded with a 0 for the new flag, so a1/a2 default to 0 (no seasonal
+    scale), matching the historical behavior exactly.
     """
-    w_s_plot = np.zeros(16)
+    w_s_plot = np.zeros(18)
     if return_mapping:
-        original_indices = [None] * 16
+        original_indices = [None] * 18
 
     icromo = np.array(x)
-    if len(icromo) != 8:
-        icromo = np.append(icromo, np.zeros(8 - len(icromo)))
+    if len(icromo) < 9:
+        icromo = np.append(icromo, np.zeros(9 - len(icromo)))
 
     w_s_plot[:3] = w[1:4]
     idx = 4
@@ -53,8 +59,10 @@ def adjust_w_for_plotting(x, w, return_mapping=False):
         w_s_plot[11] = w[idx]; idx += 1
     if icromo[6] == 1:
         w_s_plot[12:14] = w[idx:idx + 2]; idx += 2
-    if len(icromo) > 7 and icromo[7] == 1:
+    if icromo[7] == 1:
         w_s_plot[14:16] = w[idx:idx + 2]; idx += 2
+    if icromo[8] == 1:
+        w_s_plot[16:18] = w[idx:idx + 2]; idx += 2
 
     return w_s_plot
 
@@ -75,7 +83,8 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
         Number of block maxima per year: 12 for monthly, 1 for yearly.
     """
     b0, a0, xi, b1, b2, b3, b4, b5, b6 = w[:9]
-    bLT, bCI, aCI, bN1, bN2, bP1, bP2 = w[9:]
+    bLT, bCI, aCI, bN1, bN2, bP1, bP2 = w[9:16]
+    a1, a2 = (w[16], w[17]) if len(w) > 16 else (0.0, 0.0)
 
     dt = 0.001
     ti = np.arange(t00, t11 + dt, dt)
@@ -93,7 +102,8 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
            + bN1 * np.cos((2 * np.pi / 18.61) * ti) + bN2 * np.sin((2 * np.pi / 18.61) * ti)
            + bP1 * np.cos((2 * np.pi / 4.425) * ti) + bP2 * np.sin((2 * np.pi / 4.425) * ti)
            + bCI * serieCV2)
-    psi = a0 + aCI * serieCV2
+    psi = (a0 + a1 * np.cos(2 * np.pi * ti) + a2 * np.sin(2 * np.pi * ti)
+           + aCI * serieCV2)
     xit = xi
 
     h = np.maximum(1 + xit * (x0 - mut) / psi, 0.0001) ** (-1 / xit)
@@ -358,7 +368,7 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
 
     ds.attrs['description'] = (
         'Time-dependent return values for the nonstationary GEV model. '
-        'x encodes active components: [seasonal(3), trend, bCI, cCI, nodal, perigean].'
+        'x encodes active components: [seasonal(3), trend, bCI, cCI, nodal, perigean, scale_seasonal].'
     )
     ds.attrs['station_name'] = modelInfo['station_name']
     ds.attrs['datum'] = 'STND'

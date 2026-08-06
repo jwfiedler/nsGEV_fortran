@@ -23,6 +23,7 @@ PARAM_NAMES = [
     'Covariate in Scale',
     'Nodal Cycle',
     'Perigean Cycle',
+    'Annual seasonal cycle in Scale',
 ]
 
 
@@ -68,8 +69,8 @@ def fitness(x, dirs, nproc=8, limits=None, calculate_uncertainty=True,
     CI = np.loadtxt(CI_file) if CI_file.exists() else np.zeros_like(T)
 
     chrom = np.asarray(x, dtype=int)
-    if len(chrom) < 8:
-        chrom = np.concatenate([chrom, np.zeros(8 - len(chrom), dtype=int)])
+    if len(chrom) < 9:
+        chrom = np.concatenate([chrom, np.zeros(9 - len(chrom), dtype=int)])
 
     if limits is None:
         raise ValueError("limits must be provided to fitness()")
@@ -77,7 +78,7 @@ def fitness(x, dirs, nproc=8, limits=None, calculate_uncertainty=True,
     # Scale maxn with model complexity (mirrors old spotpy rep logic)
     nopt = 3 + sum(
         len(_nsgevf_core._CHROM_PARAMS[i])
-        for i in range(8) if i < len(chrom) and chrom[i]
+        for i in range(9) if i < len(chrom) and chrom[i]
     )
     if nopt <= 5:
         maxn, kstop, ngs = 3000, 5, 2
@@ -88,8 +89,9 @@ def fitness(x, dirs, nproc=8, limits=None, calculate_uncertainty=True,
 
     # Decode chromosome into a human-readable model label for progress reporting
     _stage_labels = {0:'annual', 1:'semiannual', 2:'triannual', 3:'trend',
-                     4:'cov-loc', 5:'cov-scale', 6:'nodal', 7:'perigean'}
-    active = [_stage_labels[i] for i in range(8) if i < len(chrom) and chrom[i]]
+                     4:'cov-loc', 5:'cov-scale', 6:'nodal', 7:'perigean',
+                     8:'scale-seasonal'}
+    active = [_stage_labels[i] for i in range(9) if i < len(chrom) and chrom[i]]
     import sys
     print(f"  [{'+'.join(active)}]  nopt={nopt}  maxn={maxn}  ngs={ngs}  kstop={kstop}", flush=True)
     sys.stdout.flush()
@@ -192,7 +194,7 @@ def improve_convergence_limits(run_dir, model_name, model_output_dir, ridString,
 
     limits_file = run_dir / 'limits.txt'
     param_names = ['b0', 'a0', 'g0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6',
-                   'bLT', 'bCI', 'cCI', 'bN1', 'bN2', 'bP1', 'bP2']
+                   'bLT', 'bCI', 'cCI', 'bN1', 'bN2', 'bP1', 'bP2', 'a1', 'a2']
     if not limits_file.exists():
         if fallback_limits is not None:
             print(f"   limits.txt not found — building from passed limits for {model_name} model")
