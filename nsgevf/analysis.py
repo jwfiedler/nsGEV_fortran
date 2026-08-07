@@ -76,12 +76,24 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
     Returns
     -------
     df : pd.DataFrame — columns 'years', 'RL_full', 'RL_Trend', 'RL_Nodal',
-         'RL_Perigean', 'RL_CI' (metres, STND datum).
+         'RL_Perigean', 'RL_CI', 'RL_ScaleSeasonal' (metres, STND datum).
          df.attrs['covariate_name'] holds the covariate name ('MMA' or 'NONE').
     amplitude : dict — 'RL_Trend' (half start-to-end change), 'RL_Nodal',
-         'RL_Perigean', 'RL_CI' (half peak-to-peak), and 'RL_full' (half
-         peak-to-peak of the actual model return level), all in cm. 0.0 for
-         any component not active in the model.
+         'RL_Perigean', 'RL_CI', 'RL_ScaleSeasonal' (half peak-to-peak), and
+         'RL_full' (half peak-to-peak of the actual model return level), all
+         in cm. 0.0 for any component not active in the model.
+
+         RL_ScaleSeasonal isolates a1/a2 (the annual seasonal cycle in the
+         scale parameter psi = a0 + a1*cos(2*pi*t) + a2*sin(2*pi*t) + ...,
+         added because monthly-maxima residuals showed ~2-4x higher standard
+         deviation in winter vs. summer months at several stations -- see
+         run_seasonal_scale_model in models.py). Unlike the other components,
+         a1/a2 don't shift mu(t) directly; they widen/narrow the GEV scale
+         itself, so this return-level swing reflects how a wider/narrower
+         distribution moves the quantile, not a pure location shift -- still
+         expressed in the same "cm of return-level amplitude" units as every
+         other component for direct comparability, via the same isolate-and-
+         evaluate machinery.
     """
     station_dir = Path(model_output_dir) / str(station_id)
     with open(station_dir / 'best_params.json') as f:
@@ -101,6 +113,7 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
     bN1 = _param_value(w, idx_map, 'bN1'); bN2 = _param_value(w, idx_map, 'bN2')
     bP1 = _param_value(w, idx_map, 'bP1'); bP2 = _param_value(w, idx_map, 'bP2')
     bCI = _param_value(w, idx_map, 'bCI')
+    a1 = _param_value(w, idx_map, 'a1'); a2 = _param_value(w, idx_map, 'a2')
 
     def _rl_trajectory(w_sub):
         _, YR, _, _ = getTimeDependentReturnValue(
@@ -139,6 +152,13 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
         'RL_Nodal':    _half_peak_to_peak_cm(RL_Nodal) if (bN1 or bN2) else 0.0,
         'RL_Perigean': _half_peak_to_peak_cm(RL_Perigean) if (bP1 or bP2) else 0.0,
         'RL_CI':       _half_peak_to_peak_cm(RL_CI) if bCI else 0.0,
+        # a1/a2 vary *within* a year (monthly), unlike every other component
+        # here (all inter-annual), so the annual-block return-level machinery
+        # above averages the seasonal swing away to near-zero rather than
+        # capturing it -- reported directly as the scale parameter's own
+        # peak swing (sqrt(a1^2+a2^2), same units as a0) instead of routing
+        # through _rl_trajectory like the other components.
+        'ScaleSeasonal': float(np.sqrt(a1**2 + a2**2) * 100) if (a1 or a2) else 0.0,
         'RL_full':     _half_peak_to_peak_cm(RL_full),
     }
     return df, amplitude

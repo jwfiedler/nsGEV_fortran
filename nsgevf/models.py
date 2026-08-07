@@ -1767,7 +1767,7 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
         x_NPT, w_NPT = x_NP, w_NP
         wcomp = wcompNP
 
-    return STNDtoMHHW, station_name, year0, mm, x_s, w_s, SignifN, x_NPT, w_NPT, wcomp, SignifNP
+    return STNDtoMHHW, station_name, year0, mm, x_s, w_s, SignifN, x_NPT, w_NPT, wcomp, SignifNP, fixed_seasonal_scale
 
 
 def _pin_baseline_limits(x, w, limits, eps=1e-4, free=('bCI', 'cCI')):
@@ -1993,7 +1993,7 @@ def _break_ll_ties_by_correlation(CI_list, LL_values, CI_dir, recordID, timescal
     return tiebreak_winner
 
 
-def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT, wcomp, SignifN, SignifNP, limits=None, timescale='monthly'):
+def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT, wcomp, SignifN, SignifNP, limits=None, timescale='monthly', fixed_seasonal_scale=None):
     print('')
     print('****Running models with climate index...****')
     print(f'   Timescale: {timescale}')
@@ -2109,6 +2109,25 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
             else:
                 limits['bP1'] = [-_eps, _eps]
                 limits['bP2'] = [-_eps, _eps]
+
+        if fixed_seasonal_scale is not None and i == 0:
+            # Same reasoning as the nodal/perigean block above, but for a1/a2:
+            # this covariate-testing step needs its own bounds set to pin
+            # scale-seasonality to whatever run_seasonal_scale_model already
+            # decided, or config['LIMITS'] (which has no a1/a2 keys) would
+            # KeyError the moment x_NPT[8]==1, or -- if a1/a2 were left
+            # unbounded -- silently drift like nodal/perigean did before that
+            # fix, undoing the earlier stages' pinning.
+            _has_ss, x_ss_fit, w_ss_fit = fixed_seasonal_scale
+            limits = dict(limits)
+            _eps_ss = 0.003
+            if _has_ss:
+                _a1, _a2 = w_ss_fit[-2], w_ss_fit[-1]
+                limits['a1'] = [_a1 - _eps_ss, _a1 + _eps_ss]
+                limits['a2'] = [_a2 - _eps_ss, _a2 + _eps_ss]
+            else:
+                limits['a1'] = [-_eps_ss, _eps_ss]
+                limits['a2'] = [-_eps_ss, _eps_ss]
 
         if mm.attrs.get('mma_trimmed'):
             print(f'  [MMA-coverage] {CIname}: refitting baseline on {len(mm)} months with real '

@@ -262,7 +262,7 @@ def runGEVsceua(configFile):
         print("Running base models (no climate index)...")
         try:
             print(f"  Calling run_noClimateIndex_models for station {recordID}")
-            STNDtoMHHW, station_name, year0, mm, _, _, SignifN, x_NPT, w_NPT, wcomp, SignifNP = run_noClimateIndex_models(rsl_hourly,recordID,dirs, config, CIname='None', timescale=timescale)
+            STNDtoMHHW, station_name, year0, mm, _, _, SignifN, x_NPT, w_NPT, wcomp, SignifNP, fixed_seasonal_scale = run_noClimateIndex_models(rsl_hourly,recordID,dirs, config, CIname='None', timescale=timescale)
             
             print(f"  Base models completed successfully for station {station_name}")
             print(f"  Returned arrays: x_NPT={x_NPT}, w_NPT length={len(w_NPT)}")
@@ -290,7 +290,7 @@ def runGEVsceua(configFile):
         try:
             if config['MODEL_TYPE'] == 'LAG_CLIMATE_INDICES':
                 get_correlation_lag_csv(rsl_hourly, COVARIATE, dirs['CI_dir'], config, x_NPT, w_NPT, timescale=timescale)
-            results = run_CI_models(rsl_hourly,recordID,False,dirs, config,x_NPT, w_NPT, wcomp, SignifN,SignifNP, timescale=timescale)
+            results = run_CI_models(rsl_hourly,recordID,False,dirs, config,x_NPT, w_NPT, wcomp, SignifN,SignifNP, timescale=timescale, fixed_seasonal_scale=fixed_seasonal_scale)
             # results = None
             if results is None or results[0] is None:
                 print(f"Covariate models skipped")
