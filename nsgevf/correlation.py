@@ -37,6 +37,33 @@ def _locked_read(csv_path):
         f.close()
 
 
+@contextlib.contextmanager
+def _locked_write(csv_path):
+    """
+    Exclusive lock on a '.<name>.lock' file next to csv_path. Mirrors
+    batch_gev_analysis.py's `_locked` used for the shared covariates/MMA.csv
+    read-modify-write. Without this, concurrent --jobs workers calling
+    upsert_correlation_results race on CI_correlation_results.csv: each reads
+    the whole file, adds its own station's rows, and rewrites the whole file,
+    so a writer whose read predates another worker's write silently clobbers
+    that worker's just-added rows on its own overwrite (a classic lost-update
+    race). Found via Honolulu/Neah Bay (among 100+ affected stations in one
+    --jobs 6 batch): a worker's own upsert would report success, but a
+    concurrent worker's overwrite moments later erased it, so downstream lag
+    lookups and the correlation gate saw "no data" for a station that had, in
+    fact, just written its own results.
+    """
+    csv_path = Path(csv_path)
+    lock_path = csv_path.parent / f'.{csv_path.name}.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def climate_indices_norm_filename(covariate_names):
     """
     Filename for the normalized-climate-indices CSV for a given covariate
@@ -71,32 +98,36 @@ def upsert_correlation_results(CI_dir, new_df, timescale='monthly'):
     # Determine which ID column name is in use
     id_col = 'stationID' if 'stationID' in new_df.columns else 'recordID'
 
-    if csv_path.exists() and csv_path.stat().st_size > 0:
-        try:
-            existing = pd.read_csv(csv_path)
-            # Normalize column name in existing CSV to match new_df
-            existing_id_col = 'stationID' if 'stationID' in existing.columns else 'recordID'
-            if existing_id_col != id_col:
-                existing = existing.rename(columns={existing_id_col: id_col})
-            existing[id_col] = existing[id_col].astype(str)
-            new_df = new_df.copy()
-            new_df[id_col] = new_df[id_col].astype(str)
-            mask = existing.set_index([id_col, 'climateIndex']).index.isin(
-                new_df.set_index([id_col, 'climateIndex']).index
-            )
-            existing = existing[~mask]
-            combined = pd.concat([existing, new_df], ignore_index=True)
-        except pd.errors.EmptyDataError:
+    with _locked_write(csv_path):
+        if csv_path.exists() and csv_path.stat().st_size > 0:
+            try:
+                existing = pd.read_csv(csv_path)
+                # Normalize column name in existing CSV to match new_df
+                existing_id_col = 'stationID' if 'stationID' in existing.columns else 'recordID'
+                if existing_id_col != id_col:
+                    existing = existing.rename(columns={existing_id_col: id_col})
+                # Drop any corrupted rows (e.g. from a pre-fix concurrent-write
+                # collision) with a missing ID rather than crashing on them.
+                existing = existing[existing[id_col].notna()].copy()
+                existing[id_col] = existing[id_col].astype(float).astype(int).astype(str)
+                new_df = new_df.copy()
+                new_df[id_col] = new_df[id_col].astype(float).astype(int).astype(str)
+                mask = existing.set_index([id_col, 'climateIndex']).index.isin(
+                    new_df.set_index([id_col, 'climateIndex']).index
+                )
+                existing = existing[~mask]
+                combined = pd.concat([existing, new_df], ignore_index=True)
+            except pd.errors.EmptyDataError:
+                combined = new_df.copy()
+        else:
             combined = new_df.copy()
-    else:
-        combined = new_df.copy()
 
-    # Deduplicate — keep the last entry for each (stationID, climateIndex) pair
-    combined = combined.drop_duplicates(subset=[id_col, 'climateIndex'], keep='last')
+        # Deduplicate — keep the last entry for each (stationID, climateIndex) pair
+        combined = combined.drop_duplicates(subset=[id_col, 'climateIndex'], keep='last')
 
-    combined.to_csv(csv_path, index=False)
-    print(f"   Updated CI_correlation_results.csv "
-          f"({len(new_df)} row(s) upserted, {len(combined)} total rows)")
+        combined.to_csv(csv_path, index=False)
+        print(f"   Updated CI_correlation_results.csv "
+              f"({len(new_df)} row(s) upserted, {len(combined)} total rows)")
 
 
 # ---------------------------------------------------------------------------
@@ -192,9 +223,11 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
             print(f"INFO: No correlation results file found at {corr_csv}. Using lag=0.")
             lag = 0
         else:
-            dfLags = pd.read_csv(corr_csv)
+            with _locked_read(corr_csv):
+                dfLags = pd.read_csv(corr_csv)
             id_col = 'stationID' if 'stationID' in dfLags.columns else 'recordID'
-            dfLags[id_col] = dfLags[id_col].astype(str)
+            dfLags = dfLags[dfLags[id_col].notna()].copy()
+            dfLags[id_col] = dfLags[id_col].astype(float).astype(int).astype(str)
             recordID_str = str(int(recordID))
             lags = dfLags[(dfLags[id_col] == recordID_str) & (dfLags['climateIndex'] == CIname)]
             if len(lags) == 0:
@@ -208,6 +241,15 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
                 row = lags.iloc[-1]
                 lag = int(row['lag'])
                 row_corr = row.get('max_corr')
+                # max_corr can come back as a string if the CSV column has a
+                # mixed dtype (e.g. one non-numeric row elsewhere gave the
+                # whole column object dtype on read) -- coerce defensively
+                # rather than crashing this station's entire model run.
+                if row_corr is not None:
+                    try:
+                        row_corr = float(row_corr)
+                    except (TypeError, ValueError):
+                        row_corr = None
                 if lag != 0 and row_corr is not None and abs(row_corr) < min_corr:
                     print(f"   [min-corr] Lag={lag} for {CIname} at station {recordID_str} has weak "
                           f"correlation ({row_corr:.3f} < {min_corr}) — using lag=0 instead of a "

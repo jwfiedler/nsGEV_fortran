@@ -11,7 +11,7 @@ import subprocess
 import warnings
 
 from .io import get_monthly_max_time_series, get_yearly_max_time_series
-from .correlation import get_covariate, get_covariate_MMA, calculate_p_value
+from .correlation import get_covariate, get_covariate_MMA, calculate_p_value, _locked_read
 from .core import _CHROM_PARAM_SEQUENCE as _PARAM_SEQUENCE
 from .stats import save_model_to_netcdf
 from .optimization import fitness, stepwise, remove_files, improve_convergence_limits
@@ -1867,14 +1867,29 @@ def _get_raw_correlation(CI_dir, recordID, CIname, timescale, monthly_ci_dir=Non
     corr_csv = lag_source_dir / f'CI_correlation_results{lag_suffix}.csv'
     if not corr_csv.exists():
         return None, None
-    df = pd.read_csv(corr_csv)
+    with _locked_read(corr_csv):
+        df = pd.read_csv(corr_csv)
     id_col = 'stationID' if 'stationID' in df.columns else 'recordID'
-    df[id_col] = df[id_col].astype(str)
+    df = df[df[id_col].notna()].copy()
+    df[id_col] = df[id_col].astype(float).astype(int).astype(str)
     rows = df[(df[id_col] == str(int(recordID))) & (df['climateIndex'] == CIname)]
     if len(rows) == 0:
         return None, None
     row = rows.iloc[-1]
-    return row.get('max_corr'), row.get('n_obs')
+    r, n = row.get('max_corr'), row.get('n_obs')
+    # Both can come back as strings if the CSV column has a mixed dtype (e.g.
+    # one non-numeric row elsewhere gave the whole column object dtype on
+    # read) -- coerce defensively rather than letting downstream comparisons
+    # (calculate_p_value, abs()) crash on a str.
+    try:
+        r = float(r) if r is not None else None
+    except (TypeError, ValueError):
+        r = None
+    try:
+        n = float(n) if n is not None else None
+    except (TypeError, ValueError):
+        n = None
+    return r, n
 
 
 def _correlation_gate(CI_list, LL_values, CI_dir, recordID, timescale, monthly_ci_dir, n_obs, alpha=0.05, min_r=0.10):
@@ -2242,7 +2257,8 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     lag_dict = {}
     CI_corr_file = CI_dir / 'CI_correlation_results.csv'
     if CI_corr_file.exists():
-        lag_df = pd.read_csv(CI_corr_file)
+        with _locked_read(CI_corr_file):
+            lag_df = pd.read_csv(CI_corr_file)
         # Ensure recordID types match for comparison
         recordID_int = int(recordID)
         # Support both old ('recordID') and new ('stationID') CSV column names
