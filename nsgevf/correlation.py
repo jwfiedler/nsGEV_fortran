@@ -147,7 +147,7 @@ def calculate_p_value(r, n):
 # ---------------------------------------------------------------------------
 
 def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolate=True, period='M',
-                  monthly_ci_dir=None, min_corr=0.15, covariate_names=None):
+                  monthly_ci_dir=None, min_corr=0.10, covariate_names=None):
     """
     Retrieve and (optionally) lag-shift a normalized climate index to align
     with the monthly- or yearly-maxima dates.
@@ -202,6 +202,18 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
         long lag built on such a peak is more likely noise than a real
         teleconnection. Does not affect the covariate's inclusion/significance
         in the GEV fit itself, only which lag gets applied if it is included.
+
+        Matches ``_correlation_gate``'s ``min_r=0.10`` in models.py (Cohen's
+        "small effect" floor) -- previously this was a separate, stricter
+        0.15 threshold, so a covariate could be *selected* because
+        ``_correlation_gate`` found its lagged correlation significant and
+        above 0.10, then silently get fit with lag=0 anyway because that same
+        correlation fell short of this function's own 0.15 bar. Found via a
+        172-station audit: 34 stations (~20%) had a selected covariate with a
+        genuine r in [0.10, 0.15) at a nonzero lag that was being discarded
+        this way, spanning many regions (Gulf/Atlantic coast, Alaska, Japan,
+        South Pacific) -- not an isolated case. Aligning the two thresholds
+        means a covariate that clears selection also gets its lag trusted.
 
     Returns
     -------
