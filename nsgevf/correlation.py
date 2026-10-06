@@ -11,6 +11,8 @@ from pathlib import Path
 from scipy.signal import detrend
 from scipy.stats import t as t_dist, linregress
 
+from .blocks import DEFAULT_BLOCK_START_MONTH, block_freqs
+
 
 @contextlib.contextmanager
 def _locked_read(csv_path):
@@ -147,7 +149,8 @@ def calculate_p_value(r, n):
 # ---------------------------------------------------------------------------
 
 def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolate=True, period='M',
-                  monthly_ci_dir=None, min_corr=0.10, covariate_names=None):
+                  monthly_ci_dir=None, min_corr=0.10, covariate_names=None,
+                  block_start_month=DEFAULT_BLOCK_START_MONTH):
     """
     Retrieve and (optionally) lag-shift a normalized climate index to align
     with the monthly- or yearly-maxima dates.
@@ -177,7 +180,8 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     period : str
         ``'M'`` for monthly alignment (default) or ``'Y'`` for yearly.
         When ``'Y'``, the lag-shifted *monthly* series is resampled to
-        water-year (Oct-Sep) means — see ``monthly_ci_dir`` below.
+        yearly-block means (blocks start in ``block_start_month``; default
+        Oct-Sep water year) — see ``monthly_ci_dir`` below.
     monthly_ci_dir : Path or None
         Only used when ``period == 'Y'``. Directory holding the *monthly*
         model's ``CI_correlation_results.csv`` (typically
@@ -185,7 +189,7 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
         for a yearly run). When given, the lag is sourced from the monthly
         correlation search — which has ~12x the observations to reliably
         determine it — and applied to the raw monthly series *before*
-        resampling to water-year means. This preserves sub-annual lag
+        resampling to yearly-block means. This preserves sub-annual lag
         precision (empirically, most climate-index lags are well under a
         year) that resampling to annual means first and then independently
         searching whole-year shifts cannot represent. Mirrors
@@ -202,6 +206,9 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
         long lag built on such a peak is more likely noise than a real
         teleconnection. Does not affect the covariate's inclusion/significance
         in the GEV fit itself, only which lag gets applied if it is included.
+    block_start_month : int
+        First month of each yearly block (period == 'Y' with monthly_ci_dir
+        only), matching the block maxima -- see nsgevf.blocks. Default 10.
 
         Matches ``_correlation_gate``'s ``min_r=0.10`` in models.py (Cohen's
         "small effect" floor) -- previously this was a separate, stricter
@@ -281,12 +288,14 @@ def get_covariate(t_monthly_max, CI_dir, CIname='PMM', recordID=None, interpolat
     if period == 'Y':
         if monthly_ci_dir is not None:
             # Shift the raw MONTHLY series by the monthly-determined lag (in
-            # months) FIRST, then resample to water-year (Oct-Sep) means --
-            # preserves sub-annual lag precision; see monthly_ci_dir docstring.
+            # months) FIRST, then resample to yearly-block means (same blocks
+            # as the block maxima) -- preserves sub-annual lag precision; see
+            # monthly_ci_dir docstring.
+            resample_freq, period_freq = block_freqs(block_start_month)
             CI_df = CI_df.shift(lag)
-            CI_df = CI_df.resample('YE-SEP').mean()
-            CI_df.index = CI_df.index.to_period('Y-SEP')
-            t_periods = t_dates.to_period('Y-SEP')
+            CI_df = CI_df.resample(resample_freq).mean()
+            CI_df.index = CI_df.index.to_period(period_freq)
+            t_periods = t_dates.to_period(period_freq)
         else:
             # Old behavior: resample monthly CI to calendar-year means, then
             # shift by lag years (lag here came from an independent
@@ -337,8 +346,9 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
         ``'instant'`` (default) — use the monthly MMA value for the month
         in which each (monthly or annual) maximum occurred.
         ``'yearly-avg'`` — for the yearly timescale only, resample MMA to
-        water-year (Oct–Sep) means before alignment.  Has no effect when
-        ``timescale='monthly'``.
+        yearly-block means before alignment (blocks start in
+        ``config['BLOCK_START_MONTH']``, default Oct-Sep water year).  Has no
+        effect when ``timescale='monthly'``.
     """
     CI_dir = Path(CI_dir)
     CIname_raw = config['COVARIATE'] if config else 'MMA'
@@ -352,12 +362,15 @@ def get_covariate_MMA(t_monthly_max, CI_dir, config, record_id, timescale='month
     CI_df = df[str(record_id)]
 
     if timescale == 'yearly' and mma_sampling == 'yearly-avg':
-        # Resample monthly MMA to water-year means (Oct–Sep) then align.
-        CI_df = CI_df.resample('YE-SEP').mean()
+        # Resample monthly MMA to yearly-block means (same blocks as the
+        # block maxima) then align; the anchored period maps each date to its
+        # block without duplicate labels.
+        resample_freq, period_freq = block_freqs(
+            (config or {}).get('BLOCK_START_MONTH', DEFAULT_BLOCK_START_MONTH))
+        CI_df = CI_df.resample(resample_freq).mean()
         t_dates = pd.DatetimeIndex(pd.to_datetime(np.asarray(t_monthly_max)))
-        # A-SEP maps each date to its Oct–Sep water year without duplicate labels.
-        t_periods = t_dates.to_period('Y-SEP')
-        CI_df.index = CI_df.index.to_period('Y-SEP')
+        t_periods = t_dates.to_period(period_freq)
+        CI_df.index = CI_df.index.to_period(period_freq)
     else:
         # Instantaneous: look up the MMA for the month of each extreme event.
         # Works identically for monthly and yearly timescales.

@@ -102,7 +102,8 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
         _monthly_ci_dir = config.get('MONTHLY_CI_DIR') if timescale == 'yearly' else None
         _covariate_names = config['COVARIATE'] if isinstance(config['COVARIATE'], list) else [config['COVARIATE']]
         _ci_values, ci_lag = get_covariate(mm['t_monthly_max'], CI_dir, CIname, recordID, period=period,
-                                           monthly_ci_dir=_monthly_ci_dir, covariate_names=_covariate_names)
+                                           monthly_ci_dir=_monthly_ci_dir, covariate_names=_covariate_names,
+                                           block_start_month=config.get('BLOCK_START_MONTH', 10))
         mm['CI'] = _ci_values
         mm['CI'].to_csv(run_dir / 'CI.txt', header=False, index=False)
     else:
@@ -517,8 +518,12 @@ def run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutMo
         )
         w_T, mio, standard_error = run_fitness(x_T, dirs, nproc, limits=limits, calculate_uncertainty=True)
         
-        # Check if optimization failed: trend must improve over seasonal (LL can be negative for yearly data)
-        if np.isnan(w_T[0]) or np.isinf(w_T[0]) or w_T[0] < w_s[0]:
+        # Check if optimization failed: trend must improve over seasonal (LL can be negative for yearly data).
+        # When the trend is pinned from the monthly model (_fix_trend), it is forced into the yearly model
+        # regardless of the LRT below, so keep the pinned fit unless it is genuinely invalid -- reverting to
+        # the seasonal-only params (3-element x) and then forcing SignifTrend=True crashed run_nodal_model
+        # (x_N[6] on a length-3 array), e.g. Nauru when its pinned-trend LL tied the seasonal LL.
+        if np.isnan(w_T[0]) or np.isinf(w_T[0]) or (w_T[0] < w_s[0] and not _fix_trend):
             print(f"\n*** WARNING: Trend model optimization failed (LL={w_T[0]:.3f} did not improve over seasonal {w_s[0]:.3f}) ***")
             print(f"    Reverting to seasonal model parameters instead of storing invalid trend results.")
             # Load seasonal model's mio and standard_error

@@ -15,6 +15,9 @@ import requests
 from pathlib import Path
 from datetime import datetime
 
+from .blocks import (DEFAULT_BLOCK_START_MONTH, block_freqs, block_year,
+                     block_end, block_first_start)
+
 
 def mask_flagged_tsunamis(sea_level_series, recordID, flagged_csv_path, window_hours=36):
     """
@@ -583,7 +586,13 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     If ``config['PREMADE_MONTHLY_MAXIMA_DIR']`` is set and a matching
     ``{recordID}_EWL_MHHW.csv`` file exists, the yearly maxima are derived by
     taking the max pre-made monthly value (converted MHHW->STND) within each
-    Oct-Sep water year, instead of resampling ``rsl_hourly`` directly.
+    yearly block, instead of resampling ``rsl_hourly`` directly.
+
+    Blocks start in ``config['BLOCK_START_MONTH']`` (default 10, the Oct-Sep
+    water year) and are labeled by the year they end in -- see nsgevf.blocks.
+    Blocks that run past the end of the data window are dropped, so a partial
+    final block can't lack the station's busy season (with the default water
+    year this block was already excluded by the coverage check / never formed).
 
     Returns
     -------
@@ -594,16 +603,26 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     year0 : int
     """
     sea_level_series, STNDtoMHHW, station_name = _get_station_sea_level(recordID, rsl_hourly)
+    block_start_month = int((config or {}).get('BLOCK_START_MONTH', DEFAULT_BLOCK_START_MONTH))
+    resample_freq, _ = block_freqs(block_start_month)
+    window_start = block_first_start(1950, block_start_month)   # first block ends in 1950
+    window_end = pd.Timestamp('2025-12-31')
+    if block_start_month != DEFAULT_BLOCK_START_MONTH:
+        print(f"   Yearly blocks start in month {block_start_month} (labeled by the year they end in)")
 
     premade_path = _premade_maxima_path(recordID, config)
     if premade_path is not None:
         print(f"   Using pre-made monthly maxima file: {premade_path}")
 
         df = load_premade_monthly_maxima(premade_path)
-        df = df[(df['date'] >= '1949-10-01') & (df['date'] <= '2025-12-31')].reset_index(drop=True)
+        df = df[(df['date'] >= window_start) & (df['date'] <= window_end)].reset_index(drop=True)
         if df['datum'].iloc[0] == 'MHHW':
             df['sea_level'] = df['sea_level'] + STNDtoMHHW  # MHHW -> STND
-        df['water_year'] = df['date'].dt.year + (df['date'].dt.month >= 10).astype(int)
+        df['water_year'] = block_year(df['date'], block_start_month)
+        if block_start_month != DEFAULT_BLOCK_START_MONTH:
+            # drop a final block that runs past the data window (kept as-is for
+            # the default water year, to leave existing runs unchanged)
+            df = df[[block_end(y, block_start_month) <= window_end for y in df['water_year']]].reset_index(drop=True)
 
         idx = df.groupby('water_year')['sea_level'].idxmax()
         yearly = df.loc[idx].sort_values('water_year').reset_index(drop=True)
@@ -628,16 +647,16 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
         return out, STNDtoMHHW, station_name, year0
 
     # ---- Common processing ----
-    sea_level_series = sea_level_series.sel(time=slice('1949-10', '2025'))
+    sea_level_series = sea_level_series.sel(time=slice(window_start, window_end + pd.Timedelta(hours=23)))
     sea_level_series = sea_level_series.dropna('time')
     flagged_csv = (config or {}).get('FLAGGED_TSUNAMIS_CSV')
     if flagged_csv:
         sea_level_series = mask_flagged_tsunamis(sea_level_series, recordID, flagged_csv)
 
-    yearly_max = sea_level_series.resample(time='YE-SEP').max().squeeze()
-    t_yearly_max = sea_level_series.resample(time='YE-SEP').map(lambda x: x.idxmax(dim='time'))
+    yearly_max = sea_level_series.resample(time=resample_freq).max().squeeze()
+    t_yearly_max = sea_level_series.resample(time=resample_freq).map(lambda x: x.idxmax(dim='time'))
     t_yearly_max['time'] = pd.to_datetime(t_yearly_max.values)
-    hourly_count = sea_level_series.resample(time='YE-SEP').count().squeeze()
+    hourly_count = sea_level_series.resample(time=resample_freq).count().squeeze()
 
     t_year = t_yearly_max['time'].dt.year
     t_month = t_yearly_max['time'].dt.month
@@ -648,9 +667,10 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     t_month = np.array(t_month)
     hourly_count = np.array(hourly_count)
 
-    # Use water-year label (Oct–Sep) so t aligns with the YE-SEP resampling blocks
-    # and with the RL_best.nc Year axis.  Events in Oct–Dec belong to the next year.
-    water_year = t_year + (t_month >= 10).astype(int)
+    # Label each block by the year it ends in, so t aligns with the resampling
+    # blocks and with the RL_best.nc Year axis (default water year: events in
+    # Oct-Dec belong to the next year).
+    water_year = block_year(pd.to_datetime(t_yearly_max), block_start_month)
     year0 = int(water_year[0])
     t = (water_year - water_year[0]).astype(float)
 
@@ -659,6 +679,9 @@ def get_yearly_max_time_series(recordID, rsl_hourly, config=None):
     # the rationale) rather than a mean/std threshold that shifts depending on
     # unrelated filtering (e.g. tsunami exclusion) applied upstream.
     mask = hourly_count >= (0.5 * 365 * 24)
+    # ...and any block that runs past the end of the data window (empty blocks
+    # have no maximum, hence a NaN label -- the coverage check already drops them)
+    mask &= np.array([np.isfinite(y) and block_end(y, block_start_month) <= window_end for y in water_year])
     t = t[mask]
     yearly_max = yearly_max[mask]
     t_yearly_max = t_yearly_max[mask]
