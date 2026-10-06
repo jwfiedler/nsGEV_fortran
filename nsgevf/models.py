@@ -388,7 +388,7 @@ def run_seasonal_model(ridString, dirs, runWithoutModel=False, modelType='GEV_Se
     return x_s, w_s
 
 ## Seasonal cycle in scale
-def run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_Sscale', nproc=1, limits=None, timescale='monthly'):
+def run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=False, modelType='GEV_Sscale', nproc=1, limits=None, timescale='monthly', skip=False):
     """
     Test whether an annual seasonal cycle in the scale parameter (psi = a0 +
     a1*cos(2*pi*t) + a2*sin(2*pi*t) + ...) improves the fit over the
@@ -426,6 +426,10 @@ def run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutMod
 
     if timescale == 'yearly':
         print("  Yearly timescale: skipping seasonal-in-scale selection (no within-year variance to model).")
+        return False, None, None
+
+    if skip:
+        print("  SKIP_SEASONAL_SCALE=True: skipping seasonal-in-scale selection.")
         return False, None, None
 
     x_ss = np.concatenate((x_s, [0, 0, 0, 0, 0, 1]))  # [seasonal(3), trend, bCI, cCI, nodal, perigean, scale-seasonal]
@@ -1716,7 +1720,7 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
 
     # Run the basic models for seasonal, seasonal-in-scale, trend, and nodal/perigean cycle
     x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale, skip=config.get('SKIP_SEASONAL_SCALE', False))
     x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
 
     # Run nodal and perigean models, using previous results for comparison
@@ -2175,9 +2179,19 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     # correlation just because it edges out equally-uninformative rivals by a
     # small margin (found at Toke Point: PDO won with r=0.036 over RONI's
     # r=0.179, by a LL margin of just 0.73). See _correlation_gate's docstring.
+    #
+    # This gate only makes sense when multiple candidate covariates are
+    # competing (climate indices) -- it reads CI_correlation_results.csv,
+    # which is never populated for MMA (MMA is always the sole candidate, not
+    # one of several competing indices), so it would unconditionally
+    # disqualify MMA regardless of how significant its LRT is. Skip it for
+    # MMA runs and treat all (i.e. the one) candidate as eligible.
     _monthly_ci_dir = config.get('MONTHLY_CI_DIR') if timescale == 'yearly' else None
-    gated_LL_values, _any_corr_eligible = _correlation_gate(
-        CI_list, LL_values, CI_dir, recordID, timescale, _monthly_ci_dir, n_obs)
+    if config.get('MODEL_TYPE') == 'MMA':
+        gated_LL_values, _any_corr_eligible = LL_values.copy(), True
+    else:
+        gated_LL_values, _any_corr_eligible = _correlation_gate(
+            CI_list, LL_values, CI_dir, recordID, timescale, _monthly_ci_dir, n_obs)
 
     # Find the model with the best fit based on log-likelihood (all models have same # of parameters)
     # Use the ungated LL_values for indexing when nothing passed the correlation
@@ -2218,6 +2232,18 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
         print(f'  => Best covariate NOT significant (p >= 0.05)')
         print(f'  => Will use baseline model without covariate')
     
+    # Raw (pre-fit) correlation used to gate the winning covariate's eligibility --
+    # see _correlation_gate's docstring. Re-fetched here (rather than threaded
+    # through from the gate) purely for reporting; it does not affect selection.
+    # Not applicable to MMA runs (never in CI_correlation_results.csv, and the
+    # gate is skipped for MMA above) -- left as None rather than a misleading 0/None.
+    if config.get('MODEL_TYPE') == 'MMA':
+        best_raw_r = best_raw_n = best_raw_p = None
+    else:
+        best_raw_r, best_raw_n = _get_raw_correlation(
+            CI_dir, recordID, CI_list[best_model], timescale, _monthly_ci_dir)
+        best_raw_p = calculate_p_value(best_raw_r, best_raw_n) if (best_raw_r is not None and best_raw_n) else None
+
     # Prepare comparison results for output
     comparison_results = {
         'selection_method': 'log_likelihood',
@@ -2225,9 +2251,20 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
         'station_name': str(station_name),
         'n_observations': int(n_obs),
         'note': 'All covariate models have identical parameter counts, so selection is based on log-likelihood',
+        'baseline_comparison': {
+            'baseline_LL': float(baseline_LL),
+            'best_LL': float(best_LL),
+            'delta_LL_vs_baseline': float(delta_LL_vs_baseline),
+            'LRT_vs_baseline': float(LRT_vs_baseline),
+            'critical_value_chi2_df1_p05': float(critical_value),
+            'significant': bool(SignifCvte1_any),
+            'raw_correlation_r': float(best_raw_r) if best_raw_r is not None else None,
+            'raw_correlation_n': float(best_raw_n) if best_raw_n is not None else None,
+            'raw_correlation_p': float(best_raw_p) if best_raw_p is not None else None,
+        },
         'models': []
     }
-    
+
     print(f'\nCovariate selection based on log-likelihood (all models have same complexity):')
     for i, ci in enumerate(CI_list):
         delta_LL = LL_values[i] - best_LL  # Difference from best (negative = worse)
@@ -2239,7 +2276,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
             'LRT_significant(p<0.05)': bool(SignifCvte1[i]),
             'selected': bool(i == best_model)
         })
-    
+
     print(f'\nBest model selected: {CI_list[best_model]}')
     comparison_results['best_model'] = CI_list[best_model]
     
@@ -2421,7 +2458,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
     else:
         print('Running models with climate index without nodal component...')
         x_s, w_s = run_seasonal_model(ridString, dirs, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', nproc=nproc, timescale=timescale)
-        fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+        fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale, skip=config.get('SKIP_SEASONAL_SCALE', False))
         x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, limits=limits, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_trend_params=fixed_tidal, fixed_seasonal_scale=fixed_seasonal_scale)
         # Test covariate against trend model (if trend significant) or seasonal model (if not)
         if SignifTrend:
@@ -2481,7 +2518,7 @@ def run_all_models(rsl_xr, recordID, runWithoutModel, dirs, config, ReturnPeriod
 
     # Run the basic models for seasonal, seasonal-in-scale, trend and nodal cycle
     x_s, w_s = run_seasonal_model(ridString, dirs, runWithoutModel=runWithoutModel, modelType='GEV_SeasonalMu', timescale=timescale)
-    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale)
+    fixed_seasonal_scale = run_seasonal_scale_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, nproc=nproc, timescale=timescale, skip=config.get('SKIP_SEASONAL_SCALE', False))
     x_T, w_T, SignifTrend = run_long_term_trend_model(x_s, w_s, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
     x_N, w_N, wcompN, SignifN = run_nodal_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_Cv_NP', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
     x_P, w_P, wcompP, SignifP = run_perigean_model(x_T, w_T, x_s, w_s, SignifTrend, ridString, dirs, modelInfo, runWithoutModel=runWithoutModel, modelType='GEV_S_T_NP', nproc=nproc, fixed_seasonal_scale=fixed_seasonal_scale)
