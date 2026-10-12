@@ -113,7 +113,10 @@ def prep_model_input_data(rsl_xr, recordID, dirs, config, CIname=None, runWithou
         if timescale == 'yearly':
             _mma_sampling = config.get('MMA_SAMPLING', 'instant')
             if _mma_sampling == 'yearly-avg':
-                print(f"   NOTE: MMA covariate averaged over the water year (Oct-Sep) containing each annual extreme.")
+                from .blocks import DEFAULT_BLOCK_START_MONTH, _MONTH_ABBR
+                _bsm = config.get('BLOCK_START_MONTH', DEFAULT_BLOCK_START_MONTH)
+                _bsm_name = _MONTH_ABBR[(_bsm - 1) % 12].title()
+                print(f"   NOTE: MMA covariate averaged over the yearly block starting in {_bsm_name} containing each annual extreme.")
             else:
                 print(f"   NOTE: MMA covariate sampled at the month of each annual extreme (instantaneous).")
         # Check if CI.txt already exists and runWithoutModel is True to avoid recalculating MMA
