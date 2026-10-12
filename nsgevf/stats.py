@@ -86,13 +86,27 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
     bLT, bCI, aCI, bN1, bN2, bP1, bP2 = w[9:16]
     a1, a2 = (w[16], w[17]) if len(w) > 16 else (0.0, 0.0)
 
-    dt = 0.001
-    ti = np.arange(t00, t11 + dt, dt)
-
-    if serieCV.dtype == 'O':
-        serieCV2 = np.zeros(len(ti))
+    if km == 1:
+        # Yearly (block) maxima: one block per year, fit with mu evaluated at
+        # the block's own time t_k and its own covariate value. Evaluate the
+        # block the same way here, rather than integrating over [t00, t11) and
+        # linearly interpolating the covariate between neighbouring blocks --
+        # that blended block k with block k+1 (e.g. one El Nino split across
+        # two labels). Blocks missing from T take the nearest block's covariate.
+        dt = 1.0
+        ti = np.array([float(t00)])
+        if serieCV.dtype == 'O':
+            serieCV2 = np.zeros(1)
+        else:
+            serieCV2 = np.array([serieCV[int(np.argmin(np.abs(np.asarray(T, dtype=float) - t00)))]], dtype=float)
     else:
-        serieCV2 = np.interp(ti, T, serieCV)
+        dt = 0.001
+        ti = np.arange(t00, t11 + dt, dt)
+
+        if serieCV.dtype == 'O':
+            serieCV2 = np.zeros(len(ti))
+        else:
+            serieCV2 = np.interp(ti, T, serieCV)
     serieCV2[np.isnan(serieCV2)] = 0
 
     mut = (b0 * np.exp(bLT * ti)
