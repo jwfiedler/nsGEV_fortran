@@ -1,7 +1,115 @@
 # nsgevf
 
-Nonstationary GEV analysis with a Fortran SCE-UA optimizer.  
+Nonstationary GEV analysis of sea-level extremes, with a Fortran SCE-UA optimizer.  
 Original Fortran code by Melisa Mendez, translated to free-form Fortran 90.
+
+`nsgevf` fits generalized extreme value (GEV) distributions to tide-gauge block
+maxima whose parameters vary in time with the seasons, a long-term trend, the
+nodal and perigean tidal cycles, and a covariate (a climate index or the
+station's own mean monthly anomaly). It provides:
+
+- a compiled likelihood and SCE-UA global optimizer (`run_sceua`), with the
+  Hessian for standard errors;
+- a model-selection pipeline that adds terms one at a time and keeps those the
+  data support;
+- block-maxima extraction from hourly records, at monthly or yearly resolution;
+- time-dependent return levels with confidence intervals, and per-component
+  summaries of a fitted model.
+
+It is the shared engine for the [nsGEV_CI](https://github.com/jwfiedler/nsGEV_CI)
+(climate-index covariates) and [nsGEV_MMA](https://github.com/jwfiedler/nsGEV_MMA)
+(mean-monthly-anomaly covariate) analyses, whose `batch_gev_analysis.py`
+scripts drive it across many stations.
+
+---
+
+## The model
+
+Block maxima follow a GEV distribution with location μ(t), scale ψ(t) and a
+constant shape ξ, where *t* is in years since the start of the record:
+
+```
+μ(t) = b0·exp(bLT·t)                                       trend
+     + b1·cos(2πt) + b2·sin(2πt)                           annual
+     + b3·cos(4πt) + b4·sin(4πt)                           semiannual
+     + b5·cos(8πt) + b6·sin(8πt)                           4 cycles/yr (see note)
+     + bN1·cos(2πt/18.61) + bN2·sin(2πt/18.61)             nodal
+     + bP1·cos(2πt/4.425) + bP2·sin(2πt/4.425)             perigean
+     + bCI·C(t)                                            covariate
+
+ψ(t) = a0 + a1·cos(2πt) + a2·sin(2πt) + cCI·C(t)
+```
+
+Each group of terms is switched on by one of nine flags (the "chromosome"),
+in this order: annual, semiannual, tri-annual, trend, covariate-in-location,
+covariate-in-scale, nodal, perigean, seasonal-in-scale. Fitted parameters are
+stored compactly (only the active ones, after a leading log-likelihood);
+`nsgevf.stats.adjust_w_for_plotting(x, w)` expands them to a fixed 18-slot
+layout.
+
+> **Note on the third seasonal term.** The term the code calls "tri-annual"
+> (flag 3, `b5`/`b6`) has a frequency of four cycles per year (a 3-month
+> period), not three.
+
+The trend multiplies the base location, so its rate in sea-level units is
+`b0·bLT·exp(bLT·t)`.
+
+---
+
+## Model selection
+
+`nsgevf.models` builds a station's model in stages, each compared with the
+previous one by a likelihood-ratio test at the 5% level:
+
+1. **Seasonal cycle in location** (stepwise over the three harmonics)
+2. **Seasonal cycle in scale** (monthly models only)
+3. **Long-term trend**
+4. **Nodal, perigean, or both**
+5. **Covariate in location**, then optionally in scale. With several candidate
+   climate indices, the best by log-likelihood is chosen among those whose raw
+   lagged correlation with the residual is significant and at least 0.10.
+
+Every stage is saved (`seasonal_params.json`, `trend_params.json`, …) along
+with the selected model:
+
+| File | Contents |
+|---|---|
+| `best_params.json` | `x` (flags), `w` (log-likelihood + parameters), `mio` (parameter covariance), `standard_error`, and `modelInfo` (times, block maxima, covariate series and name, lag, `year0`, `STNDtoMHHW`, `km`) |
+| `model_comparison.json` | Candidate-covariate comparison and the test against the no-covariate baseline |
+| `RL_best.nc` | Return levels by year and return period, with 95% confidence bounds |
+
+### Yearly models
+
+A yearly model (`TIMESCALE: "yearly"`, one maximum per block, `km = 1`) has no
+seasonal terms. It is normally conditioned on a monthly fit: the trend and the
+nodal and perigean terms are constrained to the monthly estimates
+(`FIXED_TIDAL_PARAMS`), and the covariate and lag chosen by the monthly model
+are offered to the yearly model, averaged over each block, and kept only if
+the yearly likelihood-ratio test supports them.
+
+Blocks begin in `BLOCK_START_MONTH` (default 10, the October–September water
+year) and are labeled by the year they end in. `nsgevf.blocks.seasonal_block_start_month`
+chooses the month from a station's fitted monthly model: the middle of the
+three-month window with the lowest probability of an extreme. This keeps one
+storm season, or one ENSO event, inside a single block.
+
+---
+
+## Modules
+
+| Module | Purpose |
+|---|---|
+| `core` | `run_sceua`, `run_sceua_with_hessian`: the Fortran likelihood and optimizer |
+| `models` | Staged model selection; reading and writing fitted models |
+| `runGEVsceua` | Run the whole pipeline for the stations in a config file |
+| `io` | Station files, datums, monthly and yearly block maxima |
+| `blocks` | Yearly block definitions and the automatic block start month |
+| `correlation` | Climate-index and MMA covariates, lag search |
+| `stats` | Time-dependent return levels, confidence intervals, NetCDF output |
+| `analysis` | Per-year return-level series, component amplitudes, return-level curves for chosen years |
+| `plotting` | Return-level and location-component figures |
+| `tsunami_detect` | Flag tsunami-contaminated hours for exclusion (`python -m nsgevf.tsunami_detect --help`) |
+| `optimization` | Fitness wrapper and parameter-limit helpers used by `models` |
 
 ---
 
@@ -147,6 +255,74 @@ ll, params, H = run_sceua_with_hessian(T, Y, CI, chromosome, bounds)
 se = np.sqrt(np.diag(np.linalg.inv(H)))
 print("standard errors:", np.round(se, 4))
 ```
+
+---
+
+## Running the pipeline
+
+`runGEVsceua` runs every stage for the stations named in a JSON config:
+
+```bash
+python -m nsgevf.runGEVsceua --config config_<station_id>.json
+```
+
+Required keys: `BASE_DIR` (run directory), `RSL_FILENAME` (hourly sea-level
+NetCDF), `STATION_IDS`, `MODEL_TYPE` (`MMA`, `CLIMATE_INDICES` or
+`LAG_CLIMATE_INDICES`), `COVARIATE`, and `LIMITS` (bounds for every parameter).
+Common optional keys: `TIMESCALE`, `BLOCK_START_MONTH`, `LOCATION_ONLY`,
+`RETURN_PERIOD`, `MONTHLY_CI_DIR`, `FIXED_TIDAL_PARAMS`, `FLAGGED_TSUNAMIS_CSV`.
+
+In practice these configs are written by `scripts/batch_gev_analysis.py` in
+nsGEV_CI or nsGEV_MMA, which also prepares the data and covariates.
+
+---
+
+## Return levels
+
+```python
+import json
+from nsgevf.stats import getTimeDependentReturnValue
+
+bp = json.load(open('best_params.json'))
+mi = bp['modelInfo']
+years, RL, upper, lower = getTimeDependentReturnValue(
+    mi['t'], mi['covariate'], bp['w'], bp['x'], [2, 10, 100], bp['mio'],
+    errorCalculation=True, km=mi['km'])
+# RL[i, j]: level for return period i in year years[j] + mi['year0'] (m, station datum)
+```
+
+Conventions worth knowing:
+
+- **Return period.** A *T*-year level is the level with an expected 1/*T*
+  exceedances per year. For rare levels this equals an annual exceedance
+  probability of 1/*T*; the two differ for return periods near or below a year.
+- **Monthly models (`km = 12`)** integrate over each calendar year, so the
+  seasonal cycle and within-year covariate changes are included. Return periods
+  below one year are meaningful (levels reached several times a year).
+- **Yearly models (`km = 1`)** evaluate each block at its own time and its own
+  covariate value, which is exactly how the model was fit. Return periods
+  below one year have no meaning for annual maxima.
+- **Datum.** Levels are relative to the station datum; subtract
+  `modelInfo['STNDtoMHHW']` for levels above MHHW.
+
+`nsgevf.analysis.get_amplitudes_and_tseries` gives each component's
+contribution to a chosen return level through time, and `get_yeartuple_RL`
+gives return-level curves for two snapshot years.
+
+---
+
+## Limitations
+
+- **Independence.** Standard errors and likelihood-ratio tests treat block
+  maxima as independent. Monthly maxima are autocorrelated, and high months can
+  cluster within a year, so monthly-model confidence intervals are too narrow
+  and short-return-period levels can be too high where clustering is strong.
+- **Heavy tails from short records.** Where one or two events dominate (ξ above
+  ~0.3 with a few decades of data), long-return-period levels are poorly
+  constrained and sensitive to how blocks are defined.
+- **Yearly block timing.** Yearly blocks are placed at whole-year times when
+  the fixed tidal cycles are evaluated, not at the block midpoint, an offset of
+  up to a few months.
 
 ---
 

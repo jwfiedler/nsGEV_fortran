@@ -217,6 +217,7 @@ def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalcu
     """
     T = np.array(T0)
     serieCV = np.array(serieCV)
+    mio = np.asarray(mio, dtype=float) if mio is not None else None   # best_params.json stores it as a list
     years = _year_edges(T, km)
     wbest = adjust_w_for_plotting(x, w)
 
@@ -277,6 +278,7 @@ def getTimeDependentReturnValueTidal(T0, serieCV, w, x, ReturnPeriod, mio,
                                      errorCalculation=True, tidecomp='Both', km=12):
     T = np.array(T0)
     serieCV = np.array(serieCV)
+    mio = np.asarray(mio, dtype=float) if mio is not None else None   # best_params.json stores it as a list
     years = _year_edges(T, km)
     wbest = adjust_w_for_plotting(x, w)
 

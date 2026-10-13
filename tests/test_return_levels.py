@@ -83,3 +83,14 @@ def test_monthly_and_yearly_agree_for_the_same_stationary_distribution():
     monthly = getTimeDependentReturnValue(tm, np.zeros_like(tm), [0.0, mu_m, a_m, xi], [0] * 9,
                                           RETURN_PERIODS, None, errorCalculation=False, km=12)[1]
     assert np.allclose(yearly[:, 0], monthly[:, 0], atol=1e-3)
+
+
+def test_covariance_may_be_a_nested_list():
+    """best_params.json stores mio as a list of lists; it must work as loaded."""
+    mio = (np.diag([0.01, 0.005, 0.05, 1e-4, 0.01, 0.005, 0.005]) ** 2)
+    from_array = getTimeDependentReturnValue(T, COV, W_YEARLY, X_YEARLY, [100], mio,
+                                             errorCalculation=True, km=1)
+    from_list = getTimeDependentReturnValue(T, COV, W_YEARLY, X_YEARLY, [100], mio.tolist(),
+                                            errorCalculation=True, km=1)
+    for a, b in zip(from_array[1:], from_list[1:]):
+        assert np.allclose(a, b)
