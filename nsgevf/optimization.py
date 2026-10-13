@@ -17,7 +17,7 @@ from .core import run_sceua_with_hessian as _run_sceua_with_hessian
 PARAM_NAMES = [
     'Annual seasonal cycle',
     'Semiannual seasonal cycle',
-    'Triannual seasonal cycle',
+    'Quarterly seasonal cycle',
     'Long-term Trend in Location',
     'Covariate in Location',
     'Covariate in Scale',
@@ -88,7 +88,7 @@ def fitness(x, dirs, nproc=8, limits=None, calculate_uncertainty=True,
         maxn, kstop, ngs = max(8000, 1000 + 800 * nopt), 10, max(3, nopt // 3)
 
     # Decode chromosome into a human-readable model label for progress reporting
-    _stage_labels = {0:'annual', 1:'semiannual', 2:'triannual', 3:'trend',
+    _stage_labels = {0:'annual', 1:'semiannual', 2:'quarterly', 3:'trend',
                      4:'cov-loc', 5:'cov-scale', 6:'nodal', 7:'perigean',
                      8:'scale-seasonal'}
     active = [_stage_labels[i] for i in range(9) if i < len(chrom) and chrom[i]]

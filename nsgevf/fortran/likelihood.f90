@@ -2,7 +2,7 @@ real(8) function functn(nopt, x)
   ! GEV log-likelihood function for nonstationary extreme value analysis.
   !
   ! The model allows the location parameter (mu) to vary with:
-  !   - Annual, semiannual, and triannual seasonal cycles
+  !   - Annual, semiannual, and quarterly seasonal cycles
   !   - A long-term trend (exponential form: b0 * exp(bLT * T))
   !   - A covariate (e.g. mean monthly anomaly)
   !   - Nodal (18.61-year) and perigean (4.425-year) tidal cycles
@@ -34,7 +34,7 @@ real(8) function functn(nopt, x)
   real(8), parameter :: pi    = 3.141592653589793d0
   real(8), parameter :: ak    = 2.0d0 * pi            ! annual
   real(8), parameter :: ak2   = 2.0d0 * ak            ! semiannual
-  real(8), parameter :: ak3   = 4.0d0 * ak            ! triannual (4*pi/yr)
+  real(8), parameter :: ak3   = 4.0d0 * ak            ! quarterly (4 cycles/yr, 8*pi rad/yr)
   real(8), parameter :: ak18  = 2.0d0 * pi / 18.61d0  ! nodal
   real(8), parameter :: ak4   = 2.0d0 * pi / 4.425d0  ! perigean
 

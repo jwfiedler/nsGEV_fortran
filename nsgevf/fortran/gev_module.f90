@@ -15,7 +15,7 @@ module gev_data
   ! Chromosome: binary flags controlling which model components are active
   !   icromo(1) = annual seasonal cycle        (b1, b2)
   !   icromo(2) = semiannual seasonal cycle    (b3, b4)
-  !   icromo(3) = triannual seasonal cycle     (b5, b6)
+  !   icromo(3) = quarterly seasonal cycle     (b5, b6)
   !   icromo(4) = long-term trend in location  (bLT)
   !   icromo(5) = covariate in location        (bCI)
   !   icromo(6) = covariate in scale           (cCI)

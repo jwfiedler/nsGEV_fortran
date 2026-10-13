@@ -20,7 +20,7 @@ def run_sceua(T, Y, CI, chromosome, bounds, *,
         Covariate time series (e.g. MMA). Pass zeros if unused.
     chromosome : array_like, shape (8,) or (9,), dtype int
         Binary flags activating model components:
-          [annual, semiannual, triannual, trend, cov_location,
+          [annual, semiannual, quarterly, trend, cov_location,
            cov_scale, nodal, perigean, scale_seasonal]
         A length-8 chromosome (no scale_seasonal flag) is still accepted
         for backward compatibility -- the ninth flag is treated as 0.
@@ -102,7 +102,7 @@ def run_sceua_with_hessian(T, Y, CI, chromosome, bounds, **kwargs):
 _PARAM_ORDER = ['b0', 'a0', 'g0',
                 'b1', 'b2',   # annual (icromo[0])
                 'b3', 'b4',   # semiannual (icromo[1])
-                'b5', 'b6',   # triannual (icromo[2])
+                'b5', 'b6',   # quarterly, 4 cycles/yr (icromo[2])
                 'bLT',        # trend (icromo[3])
                 'bCI',        # covariate location (icromo[4])
                 'cCI',        # covariate scale (icromo[5])

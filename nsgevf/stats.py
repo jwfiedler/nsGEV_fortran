@@ -21,7 +21,7 @@ def adjust_w_for_plotting(x, w, return_mapping=False):
       [0-2]  b0, a0, xi          (always present)
       [3-4]  b1, b2              (annual seasonal, if x[0])
       [5-6]  b3, b4              (semi-annual, if x[1])
-      [7-8]  b5, b6              (tri-annual, if x[2])
+      [7-8]  b5, b6              (quarterly, 4 cycles/yr, if x[2])
       [9]    bLT                 (long-term trend, if x[3])
       [10]   bCI                 (covariate in location, if x[4])
       [11]   cCI                 (covariate in scale, if x[5])

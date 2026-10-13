@@ -32,7 +32,7 @@ constant shape ξ, where *t* is in years since the start of the record:
 μ(t) = b0·exp(bLT·t)                                       trend
      + b1·cos(2πt) + b2·sin(2πt)                           annual
      + b3·cos(4πt) + b4·sin(4πt)                           semiannual
-     + b5·cos(8πt) + b6·sin(8πt)                           4 cycles/yr (see note)
+     + b5·cos(8πt) + b6·sin(8πt)                           quarterly
      + bN1·cos(2πt/18.61) + bN2·sin(2πt/18.61)             nodal
      + bP1·cos(2πt/4.425) + bP2·sin(2πt/4.425)             perigean
      + bCI·C(t)                                            covariate
@@ -41,15 +41,14 @@ constant shape ξ, where *t* is in years since the start of the record:
 ```
 
 Each group of terms is switched on by one of nine flags (the "chromosome"),
-in this order: annual, semiannual, tri-annual, trend, covariate-in-location,
+in this order: annual, semiannual, quarterly, trend, covariate-in-location,
 covariate-in-scale, nodal, perigean, seasonal-in-scale. Fitted parameters are
 stored compactly (only the active ones, after a leading log-likelihood);
 `nsgevf.stats.adjust_w_for_plotting(x, w)` expands them to a fixed 18-slot
 layout.
 
-> **Note on the third seasonal term.** The term the code calls "tri-annual"
-> (flag 3, `b5`/`b6`) has a frequency of four cycles per year (a 3-month
-> period), not three.
+The three seasonal terms have periods of 12, 6 and 3 months (one, two and
+four cycles per year).
 
 The trend multiplies the base location, so its rate in sea-level units is
 `b0·bLT·exp(bLT·t)`.
@@ -230,7 +229,7 @@ Y = (1.0 * np.exp(0.002 * T) + 0.10 * np.cos(2 * np.pi * T)
      + rng.gumbel(0.0, 0.08, T.size))         # metres
 CI = np.zeros_like(T)                         # covariate (unused here)
 
-# Model terms, 9 flags: annual, semiannual, triannual, trend,
+# Model terms, 9 flags: annual, semiannual, quarterly, trend,
 #   covariate-in-location, covariate-in-scale, nodal, perigean, seasonal-in-scale
 chromosome = [1, 0, 0, 1, 0, 0, 0, 0, 0]      # annual cycle + trend
 
