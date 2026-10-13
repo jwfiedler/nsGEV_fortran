@@ -195,6 +195,19 @@ def calculate_std(w, x, t00, t11, T, serieCV, mio, r, km=12):
 # Time-dependent return values
 # ---------------------------------------------------------------------------
 
+def _year_edges(T, km):
+    """Interval edges for the return-level time axis; the last edge has no level.
+
+    Monthly maxima (fractional T): one interval per calendar year spanned.
+    Yearly maxima (km == 1): T holds whole-number block labels, so
+    ceil(T[-1]) == T[-1] and the calendar-year rule would leave the final block
+    without an interval -- give every block from the first to the last its own.
+    """
+    if km == 1:
+        return np.arange(np.floor(T[0]), np.floor(T[-1]) + 2)
+    return np.arange(np.floor(T[0]), np.ceil(T[-1]) + 1)
+
+
 def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalculation=True, km=12):
     """
     Parameters
@@ -204,7 +217,7 @@ def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalcu
     """
     T = np.array(T0)
     serieCV = np.array(serieCV)
-    years = np.arange(np.floor(T[0]), np.ceil(T[-1]) + 1)
+    years = _year_edges(T, km)
     wbest = adjust_w_for_plotting(x, w)
 
     n_rp = len(ReturnPeriod)
@@ -264,7 +277,7 @@ def getTimeDependentReturnValueTidal(T0, serieCV, w, x, ReturnPeriod, mio,
                                      errorCalculation=True, tidecomp='Both', km=12):
     T = np.array(T0)
     serieCV = np.array(serieCV)
-    years = np.arange(np.floor(T[0]), np.ceil(T[-1]) + 1)
+    years = _year_edges(T, km)
     wbest = adjust_w_for_plotting(x, w)
 
     if tidecomp == 'Nodal':

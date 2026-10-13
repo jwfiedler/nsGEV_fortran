@@ -97,14 +97,15 @@ cd /path/to/nsGEV_fortran
 python -m pytest tests/ -v
 ```
 
-Expected output:
+The suite uses synthetic data only (no station files or network access) and covers:
 
-```
-tests/test_likelihood.py::test_stationary_fit          PASSED
-tests/test_likelihood.py::test_seasonal_fit            PASSED
-tests/test_likelihood.py::test_hessian_positive_definite PASSED
-3 passed in ~0.6s
-```
+| File | What it checks |
+|---|---|
+| `test_likelihood.py` | Fortran likelihood and SCE-UA optimizer, Hessian |
+| `test_blocks.py` | Yearly block labels for any start month; automatic choice of the quietest season |
+| `test_yearly_maxima.py` | Yearly block maxima from an hourly record: default water year, custom blocks, partial blocks, gaps |
+| `test_return_levels.py` | Return levels: exact block quantiles for yearly models, analytic checks for monthly |
+| `test_trend_model.py` | Trend step when the trend is pinned from the monthly fit |
 
 ---
 
