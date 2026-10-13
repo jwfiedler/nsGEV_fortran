@@ -37,7 +37,7 @@ effect immediately):
 
 ```bash
 conda activate <your-env>
-cd ~/Projects/nsGEV_fortran
+cd /path/to/nsGEV_fortran
 
 FC=/path/to/anaconda3/envs/<your-env>/bin/gfortran \
   pip install -e . --no-build-isolation
@@ -93,7 +93,7 @@ Make sure `gfortran` is on your PATH before running pip.
 ## Verifying the build
 
 ```bash
-cd ~/Projects/nsGEV_fortran
+cd /path/to/nsGEV_fortran
 python -m pytest tests/ -v
 ```
 
@@ -114,33 +114,37 @@ tests/test_likelihood.py::test_hessian_positive_definite PASSED
 import numpy as np
 from nsgevf import run_sceua, run_sceua_with_hessian
 
-# chromosome flags (8 elements): seasonal, semi-annual, tri-annual,
-#   trend, covariate-loc, covariate-scale, nodal, perigean
-chromosome = [1, 1, 0, 1, 0, 0, 0, 0]   # seasonal + trend
+# Synthetic monthly maxima: 50 years, annual cycle, slow upward trend
+rng = np.random.default_rng(0)
+T = np.arange(600) / 12                       # time in years since the record start
+Y = (1.0 * np.exp(0.002 * T) + 0.10 * np.cos(2 * np.pi * T)
+     + rng.gumbel(0.0, 0.08, T.size))         # metres
+CI = np.zeros_like(T)                         # covariate (unused here)
 
-# parameter order: [mu0, g0, sigma0, b1, b2, b3, b4, bLT]
-bounds = [
-    (-1.0, 3.0),   # mu0
-    (-0.5, 0.5),   # g0  (xi, shape)
-    (0.01, 1.0),   # sigma0
-    (-0.5, 0.5),   # b1
-    (-0.5, 0.5),   # b2
-    (-0.2, 0.2),   # b3
-    (-0.2, 0.2),   # b4
-    (-0.1, 0.1),   # bLT
-]
+# Model terms, 9 flags: annual, semiannual, triannual, trend,
+#   covariate-in-location, covariate-in-scale, nodal, perigean, seasonal-in-scale
+chromosome = [1, 0, 0, 1, 0, 0, 0, 0, 0]      # annual cycle + trend
 
-T  = np.linspace(0, 50, 500)   # time in years
-Y  = np.random.gumbel(1.0, 0.2, 500)
-CI = np.zeros(500)             # no covariate
+# Bounds are keyed by parameter name; only the active terms are needed.
+# Location: mu(t) = b0*exp(bLT*t) + b1*cos(2*pi*t) + b2*sin(2*pi*t) + ...
+bounds = {
+    'b0':  [0.5, 1.5],      # location
+    'a0':  [0.01, 0.5],     # scale
+    'g0':  [-0.5, 0.5],     # shape (xi)
+    'b1':  [-0.5, 0.5],     # annual cosine
+    'b2':  [-0.5, 0.5],     # annual sine
+    'bLT': [-0.01, 0.02],   # trend
+}
 
 ll, params = run_sceua(T, Y, CI, chromosome, bounds)
-print(f"log-likelihood = {ll:.4f}")
-print(f"mu0={params[0]:.3f}  g0={params[1]:.3f}  sigma0={params[2]:.3f}")
+b0, a0, xi, b1, b2, bLT = params
+print(f"log-likelihood = {ll:.2f}")
+print(f"b0={b0:.3f}  a0={a0:.3f}  xi={xi:+.3f}  annual amp={np.hypot(b1, b2):.3f}  bLT={bLT:.4f}")
 
-# with Hessian (for standard errors)
+# With the Hessian of the negative log-likelihood, for standard errors
 ll, params, H = run_sceua_with_hessian(T, Y, CI, chromosome, bounds)
-se = np.sqrt(np.diag(np.linalg.inv(-H)))
+se = np.sqrt(np.diag(np.linalg.inv(H)))
+print("standard errors:", np.round(se, 4))
 ```
 
 ---
@@ -152,7 +156,7 @@ extension automatically the next time Python imports `nsgevf`.  To force a manua
 rebuild:
 
 ```bash
-cd ~/Projects/nsGEV_fortran
+cd /path/to/nsGEV_fortran
 FC=/path/to/gfortran ninja -C build/cp312
 ```
 

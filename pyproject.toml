@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Nonstationary GEV analysis with Fortran SCE-UA optimizer"
 readme = "README.md"
 requires-python = ">=3.9"
+authors = [
+    {name = "Julia Fiedler", email = "jfiedler@hawaii.edu"}
+]
 dependencies = [
     "numpy",
     "pandas",
@@ -20,3 +23,7 @@ dependencies = [
     "python-dotenv",
 ]
 
+[project.urls]
+Homepage = "https://github.com/jwfiedler/nsGEV_fortran"
+Repository = "https://github.com/jwfiedler/nsGEV_fortran"
+Issues = "https://github.com/jwfiedler/nsGEV_fortran/issues"

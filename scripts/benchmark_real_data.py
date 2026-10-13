@@ -4,11 +4,19 @@ Compare nsgevf (Fortran) vs Python spotpy on real tide-gauge data.
 Loads data and bounds directly from the monthly pipeline config for a given station.
 Data is in STND (station datum), so b0 is not offset by MHHW.
 
-Usage (gevmma env):
+Development benchmark: it needs a completed monthly pipeline run and the
+earlier pure-Python implementation (`nonstationaryGEV`, with spotpy), neither
+of which ships with this package. Point to them with environment variables:
+
+    NSGEV_MONTHLY_RUN_DIR   run directory containing output/configs/config_<id>.json
+    NSGEV_PYTHON_DIR        checkout of the pure-Python implementation
+
+Usage:
     python scripts/benchmark_real_data.py [station_id]
     python scripts/benchmark_real_data.py 59
 """
 
+import os
 import sys
 import json
 import time
@@ -18,8 +26,11 @@ import pandas as pd
 from pathlib import Path
 
 # ── paths ──────────────────────────────────────────────────────────────────────
-MONTHLY_DIR = Path('/Users/jfiedler/Projects/nsGEV_MMA_monthly_data')
-NSGE_DIR    = Path('/Users/jfiedler/Projects/nsGEV')
+try:
+    MONTHLY_DIR = Path(os.environ['NSGEV_MONTHLY_RUN_DIR'])
+    NSGE_DIR    = Path(os.environ['NSGEV_PYTHON_DIR'])
+except KeyError as missing:
+    sys.exit(f"Set {missing} (see the docstring at the top of this script).")
 
 if str(NSGE_DIR) not in sys.path:
     sys.path.insert(0, str(NSGE_DIR))

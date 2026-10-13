@@ -38,6 +38,7 @@ py.install_sources(
     'nsgevf/runGEVsceua.py',
     'nsgevf/analysis.py',
     'nsgevf/blocks.py',
+    'nsgevf/tsunami_detect.py',
   ],
   subdir: 'nsgevf',
 )
