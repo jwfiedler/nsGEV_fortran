@@ -1,4 +1,4 @@
-nsgevf -- origins and attribution
+nsgevf:  Origins and Attribution
 =================================
 
 This package combines new code with adaptations of earlier work. The MIT
@@ -45,10 +45,6 @@ Methods
 -------
 The statistical framework follows:
 
-  Menéndez, M., and P. L. Woodworth (2010), Changes in extreme high water
-  levels based on a quasi-global tide-gauge data set, Journal of Geophysical
-  Research, 115, C10011.
+Menéndez, M., Woodworth, P.L., 2010. Changes in extreme high water levels based on a quasi-global tide-gauge data set. Journal of Geophysical Research: Oceans 115. https://doi.org/10.1029/2009JC005997
 
-  Méndez, F. J., M. Menéndez, A. Luceño, and I. J. Losada (2007), Analyzing
-  monthly extreme sea levels with a time-dependent GEV model, Journal of
-  Atmospheric and Oceanic Technology, 24(5), 894-911.
+Méndez, F.J., Menéndez, M., Luceño, A., Losada, I.J., 2007. Analyzing Monthly Extreme Sea Levels with a Time-Dependent GEV Model. Journal of Atmospheric and Oceanic Technology. https://doi.org/10.1175/JTECH2009.1
