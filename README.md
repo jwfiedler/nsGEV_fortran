@@ -25,33 +25,36 @@ scripts drive it across many stations.
 
 ## The model
 
-Block maxima follow a GEV distribution with location μ(t), scale ψ(t) and a
-constant shape ξ, where *t* is in years since the start of the record:
+Block maxima follow a GEV distribution whose location and scale vary in time;
+*t* is in years since the start of the record.
+
+**Location**
 
 ```
-μ(t) = b0·exp(bLT·t)                                       trend
-     + b1·cos(2πt) + b2·sin(2πt)                           annual
-     + b3·cos(4πt) + b4·sin(4πt)                           semiannual
-     + b5·cos(8πt) + b6·sin(8πt)                           quarterly
-     + bN1·cos(2πt/18.61) + bN2·sin(2πt/18.61)             nodal
-     + bP1·cos(2πt/4.425) + bP2·sin(2πt/4.425)             perigean
+μ(t) = b0·exp(bLT·t)                                       base level and trend
+     + b1·cos(2πt) + b2·sin(2πt)                           annual cycle
+     + b3·cos(4πt) + b4·sin(4πt)                           semiannual cycle
+     + b5·cos(8πt) + b6·sin(8πt)                           quarterly cycle
+     + bN1·cos(2πt/18.61) + bN2·sin(2πt/18.61)             nodal cycle
+     + bP1·cos(2πt/4.425) + bP2·sin(2πt/4.425)             perigean cycle
      + bCI·C(t)                                            covariate
-
-ψ(t) = a0 + a1·cos(2πt) + a2·sin(2πt) + cCI·C(t)
 ```
 
-Each group of terms is switched on by one of nine flags (the "chromosome"),
-in this order: annual, semiannual, quarterly, trend, covariate-in-location,
-covariate-in-scale, nodal, perigean, seasonal-in-scale. Fitted parameters are
-stored compactly (only the active ones, after a leading log-likelihood);
-`nsgevf.stats.adjust_w_for_plotting(x, w)` expands them to a fixed 18-slot
-layout.
-
-The three seasonal terms have periods of 12, 6 and 3 months (one, two and
-four cycles per year).
-
-The trend multiplies the base location, so its rate in sea-level units is
+The three seasonal cycles have periods of 12, 6 and 3 months. The trend
+multiplies the base level, so its rate in sea-level units is
 `b0·bLT·exp(bLT·t)`.
+
+**Scale**
+
+```
+ψ(t) = a0 + a1·cos(2πt) + a2·sin(2πt)                      base scale and annual cycle
+          + cCI·C(t)                                       covariate
+```
+
+**Shape**: ξ, constant.
+
+Every term except the base level, base scale and shape is optional; model
+selection decides which a station keeps.
 
 ---
 
@@ -68,14 +71,40 @@ previous one by a likelihood-ratio test at the 5% level:
    climate indices, the best by log-likelihood is chosen among those whose raw
    lagged correlation with the residual is significant and at least 0.10.
 
-Every stage is saved (`seasonal_params.json`, `trend_params.json`, …) along
-with the selected model:
+Each stage tests one group of terms against the model selected so far. Every
+stage is saved (`seasonal_params.json`, `trend_params.json`, …) along with the
+selected model:
 
 | File | Contents |
 |---|---|
 | `best_params.json` | `x` (flags), `w` (log-likelihood + parameters), `mio` (parameter covariance), `standard_error`, and `modelInfo` (times, block maxima, covariate series and name, lag, `year0`, `STNDtoMHHW`, `km`) |
 | `model_comparison.json` | Candidate-covariate comparison and the test against the no-covariate baseline |
 | `RL_best.nc` | Return levels by year and return period, with 95% confidence bounds |
+
+### How a fitted model is stored
+
+Which optional terms are active is recorded in `x`, a list of nine on/off flags
+(the "chromosome"). The fitted values are in `w`: the log-likelihood first,
+then the parameters of the active terms only, in flag order.
+
+| Flag | Term | Parameters |
+|---|---|---|
+| 0 | Annual cycle (location) | `b1`, `b2` |
+| 1 | Semiannual cycle (location) | `b3`, `b4` |
+| 2 | Quarterly cycle (location) | `b5`, `b6` |
+| 3 | Trend | `bLT` |
+| 4 | Covariate in location | `bCI` |
+| 5 | Covariate in scale | `cCI` |
+| 6 | Nodal cycle | `bN1`, `bN2` |
+| 7 | Perigean cycle | `bP1`, `bP2` |
+| 8 | Annual cycle in scale | `a1`, `a2` |
+
+`b0`, `a0` and `ξ` are always present and come first in `w`, after the
+log-likelihood. `nsgevf.stats.adjust_w_for_plotting(x, w)` expands `w` to a
+fixed 18-slot layout with zeros for inactive terms.
+
+This is the storage order only; terms are tested in the order listed under
+Model selection.
 
 ### Yearly models
 
@@ -86,11 +115,15 @@ nodal and perigean terms are constrained to the monthly estimates
 are offered to the yearly model, averaged over each block, and kept only if
 the yearly likelihood-ratio test supports them.
 
-Blocks begin in `BLOCK_START_MONTH` (default 10, the October–September water
-year) and are labeled by the year they end in. `nsgevf.blocks.seasonal_block_start_month`
-chooses the month from a station's fitted monthly model: the middle of the
-three-month window with the lowest probability of an extreme. This keeps one
-storm season, or one ENSO event, inside a single block.
+Blocks begin in `BLOCK_START_MONTH` and are labeled by the year they end in.
+The package default is 10, the October–September water year, so that configs
+written before the setting existed are read as they were fit. The nsGEV_CI and
+nsGEV_MMA scripts pass 5, the May–April meteorological year used by NOAA's
+annual high tide flooding outlook. `nsgevf.blocks.seasonal_block_start_month`
+offers a station-specific alternative from a fitted monthly model: the middle
+of the three-month window with the lowest probability of an extreme. A
+boundary outside the active storm season keeps one season, or one ENSO event,
+inside a single block.
 
 ---
 
