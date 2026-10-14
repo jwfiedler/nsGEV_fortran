@@ -1,0 +1,54 @@
+nsgevf -- origins and attribution
+=================================
+
+This package combines new code with adaptations of earlier work. The MIT
+license in LICENSE applies to the new code and to the adapted portions for
+which permission is noted below.
+
+1. Nonstationary GEV likelihood and model structure
+   (nsgevf/fortran/, other than sceua.f90)
+
+   Adapted from Fortran code by Melisa Menéndez, converted to free-form
+   Fortran 90 and extended by Julia Fiedler. The original was shared with
+   Julia Fiedler, who was given permission to adapt and redistribute it with
+   attribution.
+
+2. Return-level calculations
+   (nsgevf/stats.py: Quantilentime and related routines)
+
+   Python ports of MATLAB code by Melisa Menéndez, as updated by Ayesha Genz
+   and John Marra. The updates by Genz and Marra were prepared as works of
+   United States Government employees and are not subject to copyright
+   protection in the United States.
+
+3. SCE-UA global optimizer (nsgevf/fortran/sceua.f90)
+
+   A free-form Fortran 90 conversion of the Shuffled Complex Evolution
+   (SCE-UA) code by Qingyun Duan, University of Arizona (1990-1992):
+
+     Duan, Q., S. Sorooshian, and V. K. Gupta (1992), Effective and efficient
+     global optimization for conceptual rainfall-runoff models, Water
+     Resources Research, 28(4), 1015-1031.
+
+   This file is third-party code. It is NOT covered by the permission in (1)
+   and its redistribution terms are those of the original SCE-UA code.
+   [TO CONFIRM before public release: the license/terms of the SCE-UA source
+   this file descends from.]
+
+4. Everything else
+
+   The model-selection pipeline, block-maxima extraction and yearly block
+   definitions, covariate handling, analysis utilities and tests were written
+   by Julia Fiedler.
+
+Methods
+-------
+The statistical framework follows:
+
+  Menéndez, M., and P. L. Woodworth (2010), Changes in extreme high water
+  levels based on a quasi-global tide-gauge data set, Journal of Geophysical
+  Research, 115, C10011.
+
+  Méndez, F. J., M. Menéndez, A. Luceño, and I. J. Losada (2007), Analyzing
+  monthly extreme sea levels with a time-dependent GEV model, Journal of
+  Atmospheric and Oceanic Technology, 24(5), 894-911.

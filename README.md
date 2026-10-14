@@ -1,7 +1,7 @@
 # nsgevf
 
 Nonstationary GEV analysis of sea-level extremes, with a Fortran SCE-UA optimizer.  
-Original Fortran code by Melisa Mendez, translated to free-form Fortran 90.
+Adapted from Fortran and MATLAB code by Melisa Menéndez; see [Origins and credits](#origins-and-credits).
 
 `nsgevf` fits generalized extreme value (GEV) distributions to tide-gauge block
 maxima whose parameters vary in time with the seasons, a long-term trend, the
@@ -337,3 +337,19 @@ FC=/path/to/gfortran ninja -C build/cp312
 ```
 
 or simply re-run the pip install command.
+
+---
+
+## Origins and credits
+
+- The GEV likelihood and model structure are adapted from Fortran code by
+  **Melisa Menéndez**, used with her permission on condition of attribution.
+- The return-level routines are Python ports of her MATLAB code, as updated by
+  **Ayesha Genz** and **John Marra**.
+- The optimizer is a Fortran 90 conversion of the SCE-UA code by
+  **Qingyun Duan** (Duan, Sorooshian and Gupta, 1992).
+- The model-selection pipeline, block-maxima and yearly-block code, covariate
+  handling, analysis utilities and tests are by **Julia Fiedler**.
+
+See [`NOTICE`](NOTICE) for details and references, and [`LICENSE`](LICENSE)
+(MIT) for terms.

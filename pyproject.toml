@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Nonstationary GEV analysis with Fortran SCE-UA optimizer"
 readme = "README.md"
 requires-python = ">=3.9"
+license = {text = "MIT"}
 authors = [
     {name = "Julia Fiedler", email = "jfiedler@hawaii.edu"}
 ]
