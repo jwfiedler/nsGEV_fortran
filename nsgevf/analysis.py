@@ -115,14 +115,17 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
     bCI = _param_value(w, idx_map, 'bCI')
     a1 = _param_value(w, idx_map, 'a1'); a2 = _param_value(w, idx_map, 'a2')
 
+    # monthly models: the year each level is integrated over (1: calendar; 5: May-April met year)
+    block_start_month = int(mi.get('block_start_month') or 1)
+
     def _rl_trajectory(w_sub):
         _, YR, _, _ = getTimeDependentReturnValue(
-            T, CV, w_sub, x, [rp], None, errorCalculation=False, km=km
+            T, CV, w_sub, x, [rp], None, errorCalculation=False, km=km, block_start_month=block_start_month
         )
         return YR[0]
 
     years_edges, YR_full, _, _ = getTimeDependentReturnValue(
-        T, CV, w, x, [rp], None, errorCalculation=False, km=km
+        T, CV, w, x, [rp], None, errorCalculation=False, km=km, block_start_month=block_start_month
     )
     years = (years_edges[:-1] + year0).astype(int)
     RL_full = YR_full[0]
@@ -195,7 +198,8 @@ def get_yeartuple_RL(best_params, yeartuple, return_periods=None):
     CV = np.array(mi['covariate'], dtype=float)
 
     years_edges, YR, _, _ = getTimeDependentReturnValue(
-        T, CV, w, x, return_periods, mio, errorCalculation=False, km=km
+        T, CV, w, x, return_periods, mio, errorCalculation=False, km=km,
+        block_start_month=int(mi.get('block_start_month') or 1)
     )
     years = years_edges[:-1] + year0
     n = YR.shape[1]

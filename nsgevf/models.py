@@ -1654,6 +1654,16 @@ def run_best_model(x_cvte, w_cvte, wcomp, SignifCvte2, ridString, dirs, modelInf
 
     return x_best, w_best, wcomp, True
 
+def _block_start_month(config):
+    """Month each yearly block starts in (config BLOCK_START_MONTH), recorded in modelInfo so a monthly
+    model's return levels are annualized over the same years as the yearly blocks. 1 (calendar year)
+    when the run doesn't set it."""
+    try:
+        return int((config or {}).get('BLOCK_START_MONTH') or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 def make_modelInfo(mm, recordID, station_name, year0, STNDtoMHHW, config, CIname=None, timescale='monthly'):
     """
     Build the modelInfo dict used by run_long_term_trend_model, run_nodal_model, etc.
@@ -1675,6 +1685,7 @@ def make_modelInfo(mm, recordID, station_name, year0, STNDtoMHHW, config, CIname
         'STNDtoMHHW':      STNDtoMHHW,
         'datum':           'STND',
         'km':              km,
+        'block_start_month': _block_start_month(config),
         'error_calculation': config.get('ERROR_CALCULATION', True),
     }
 
@@ -1715,6 +1726,7 @@ def run_noClimateIndex_models(rsl_xr, recordID, dirs, config, CIname='None', tim
                  'STNDtoMHHW': STNDtoMHHW,
                  'datum': 'STND',
                  'km': km,
+                 'block_start_month': _block_start_month(config),
                  'error_calculation': config.get('ERROR_CALCULATION', True)}
 
     # Get limits from config
@@ -2101,6 +2113,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
                      'datum': 'STND',
                      'lag': ci_lag,
                      'km': km,
+                     'block_start_month': _block_start_month(config),
                      'sigma_MMA': mm.get('sigma_MMA'),
                      'error_calculation': config.get('ERROR_CALCULATION', True)}
 
@@ -2368,6 +2381,7 @@ def run_CI_models(rsl_xr, recordID, runWithoutModel, dirs, config, x_NPT, w_NPT,
                  'datum': 'STND',
                  'lag': ci_lag,
                  'km': km,
+                 'block_start_month': _block_start_month(config),
                  'sigma_MMA': mm.get('sigma_MMA'),
                  'error_calculation': config.get('ERROR_CALCULATION', True)}
     
@@ -2521,6 +2535,7 @@ def run_all_models(rsl_xr, recordID, runWithoutModel, dirs, config, ReturnPeriod
     modelInfo = {'t': mm['t'], 'covariate': mm['CI'], 'monthlyMax': mm['monthly_max'],
                  'covariateName': CIname, 'stationID': recordID, 'station_name': station_name,
                  'year0': year0, 'ReturnPeriod': ReturnPeriod, 'lag': ci_lag, 'km': km,
+                 'block_start_month': _block_start_month(config),
                  'sigma_MMA': mm.get('sigma_MMA'),
                  'error_calculation': config.get('ERROR_CALCULATION', True)}
 

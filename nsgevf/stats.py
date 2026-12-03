@@ -195,30 +195,49 @@ def calculate_std(w, x, t00, t11, T, serieCV, mio, r, km=12):
 # Time-dependent return values
 # ---------------------------------------------------------------------------
 
-def _year_edges(T, km):
-    """Interval edges for the return-level time axis; the last edge has no level.
+def _year_edges(T, km, block_start_month=1):
+    """Integration edges for the return-level time axis, and the label of each interval.
 
-    Monthly maxima (fractional T): one interval per calendar year spanned.
+    Returns (edges, labels), both in years since year0; the last entry of each has no level.
+
+    Monthly maxima (fractional T): one interval per year spanned. With
+    block_start_month=1 these are calendar years; otherwise each year runs from
+    block_start_month to the month before (e.g. 5: May-April, the met year) and is
+    labeled by the year it ends in, the same convention as the yearly blocks.
     Yearly maxima (km == 1): T holds whole-number block labels, so
     ceil(T[-1]) == T[-1] and the calendar-year rule would leave the final block
     without an interval -- give every block from the first to the last its own.
     """
     if km == 1:
-        return np.arange(np.floor(T[0]), np.floor(T[-1]) + 2)
-    return np.arange(np.floor(T[0]), np.ceil(T[-1]) + 1)
+        edges = np.arange(np.floor(T[0]), np.floor(T[-1]) + 2)
+        return edges, edges
+    offset = (int(block_start_month) - 1) / 12
+    edges = np.arange(np.floor(T[0] - offset), np.ceil(T[-1] - offset) + 1) + offset
+    labels = edges - offset + (1 if offset else 0)
+    return edges, labels
 
 
-def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalculation=True, km=12):
+def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalculation=True, km=12,
+                                block_start_month=1):
     """
     Parameters
     ----------
     km : int
         Maxima per year: 12 for monthly data, 1 for yearly data.
+    block_start_month : int
+        Monthly data only: first month of each year the hazard is integrated over
+        (1: calendar year; 5: May-April met year). Each year is labeled by the
+        year it ends in. Ignored for yearly data, whose blocks are already set.
+
+    Returns
+    -------
+    years : array of year labels (years since year0); the last entry has no level
+    YR, upper_confidence, lower_confidence : arrays (n_return_periods, n_years)
     """
     T = np.array(T0)
     serieCV = np.array(serieCV)
     mio = np.asarray(mio, dtype=float) if mio is not None else None   # best_params.json stores it as a list
-    years = _year_edges(T, km)
+    edges, years = _year_edges(T, km, block_start_month)
     wbest = adjust_w_for_plotting(x, w)
 
     n_rp = len(ReturnPeriod)
@@ -246,7 +265,7 @@ def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalcu
     for idx, r in enumerate(ReturnPeriod):
         x0 = w[1]
         for i in range(n_yr):
-            t00, t11 = years[i], years[i + 1]
+            t00, t11 = edges[i], edges[i + 1]
             # Try progressively wider brackets if the default [x0±2] doesn't straddle a root
             _bracketed = False
             for _half in [2, 5, 10, 20]:
@@ -270,16 +289,15 @@ def getTimeDependentReturnValue(T0, serieCV, w, x, ReturnPeriod, mio, errorCalcu
             upper_confidence[idx, i] = YR[idx, i] + 1.96 * ic_sqrt[idx, i]
             lower_confidence[idx, i] = YR[idx, i] - 1.96 * ic_sqrt[idx, i]
 
-    print('Time-dependent return values calculated')
     return years, YR, upper_confidence, lower_confidence
 
 
 def getTimeDependentReturnValueTidal(T0, serieCV, w, x, ReturnPeriod, mio,
-                                     errorCalculation=True, tidecomp='Both', km=12):
+                                     errorCalculation=True, tidecomp='Both', km=12, block_start_month=1):
     T = np.array(T0)
     serieCV = np.array(serieCV)
     mio = np.asarray(mio, dtype=float) if mio is not None else None   # best_params.json stores it as a list
-    years = _year_edges(T, km)
+    edges, years = _year_edges(T, km, block_start_month)
     wbest = adjust_w_for_plotting(x, w)
 
     if tidecomp == 'Nodal':
@@ -301,7 +319,7 @@ def getTimeDependentReturnValueTidal(T0, serieCV, w, x, ReturnPeriod, mio,
     for idx, r in enumerate(ReturnPeriod):
         x0 = w[1]
         for i in range(n_yr):
-            t00, t11 = years[i], years[i + 1]
+            t00, t11 = edges[i], edges[i + 1]
             _bracketed = False
             for _half in [2, 5, 10, 20]:
                 _fa = Quantilentime(x0 - _half, wbest, x, t00, t11, r, T, serieCV, km)
@@ -326,7 +344,6 @@ def getTimeDependentReturnValueTidal(T0, serieCV, w, x, ReturnPeriod, mio,
             upper_confidence[idx, i] = YR[idx, i] + 1.96 * ic_sqrt[idx, i]
             lower_confidence[idx, i] = YR[idx, i] - 1.96 * ic_sqrt[idx, i]
 
-    print('Time-dependent return values calculated')
     return years, YR, upper_confidence, lower_confidence
 
 
@@ -349,7 +366,6 @@ def getTimeDependentReturnValueSeasonal(T0, serieCV, w, x, ReturnPeriod, km=12):
                                  args=(wbest, x, t00, t11, r, T, serieCV, km))
             x0 = YR[idx, i]
 
-    print('Time-dependent return values calculated')
     return years, YR
 
 
@@ -368,6 +384,8 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
     mio = np.array(mio)
     ReturnPeriod = modelInfo['ReturnPeriod']
     km = modelInfo.get('km', 12)  # 12 for monthly maxima, 1 for yearly maxima
+    # monthly models: the year each level is integrated over (1: calendar; 5: May-April met year)
+    block_start_month = int(modelInfo.get('block_start_month') or 1) if km != 1 else 1
     has_valid_mio = (
         mio is not None
         and mio.ndim == 2
@@ -378,7 +396,7 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
     error_calculation = modelInfo.get('error_calculation', True) and has_valid_mio
     years, RL, RL_high, RL_low = getTimeDependentReturnValue(
         modelInfo['t'], modelInfo['covariate'], w, x, ReturnPeriod, mio,
-        errorCalculation=True, km=km
+        errorCalculation=True, km=km, block_start_month=block_start_month
     )
 
     cols = years[:-1] + modelInfo['year0']
@@ -405,6 +423,7 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
     ds.attrs['station_id'] = modelInfo.get('stationID', modelInfo.get('recordID', ''))
     ds.attrs['units'] = 'm'
     ds.attrs['model'] = modelName
+    ds.attrs['block_start_month'] = block_start_month
     ds.attrs['x'] = x.tolist()
     if 'covariateName' in modelInfo:
         ds.attrs['covariateName'] = modelInfo['covariateName']

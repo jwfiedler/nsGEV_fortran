@@ -94,3 +94,40 @@ def test_covariance_may_be_a_nested_list():
                                             errorCalculation=True, km=1)
     for a, b in zip(from_array[1:], from_list[1:]):
         assert np.allclose(a, b)
+
+
+# Monthly models can be annualized over May-April (met) years instead of calendar years,
+# labeled by the year they end in -- the same blocks as the yearly model.
+X_MONTHLY_COV = [0, 0, 0, 0, 1, 0, 0, 0, 0]
+W_MONTHLY_COV = [0.0, 1.5, 0.07, -0.1, 0.05]          # LL, b0, a0, xi, bCI
+T_MONTHLY = (np.arange(20 * 12) + 0.5) / 12            # 20 years, mid-month
+
+
+def test_met_year_matches_calendar_for_a_stationary_model():
+    w = [0.0, 1.5, 0.07, -0.1]
+    cal = getTimeDependentReturnValue(T_MONTHLY, np.zeros_like(T_MONTHLY), w, [0] * 9, [10], None,
+                                      errorCalculation=False, km=12)[1][0]
+    met = getTimeDependentReturnValue(T_MONTHLY, np.zeros_like(T_MONTHLY), w, [0] * 9, [10], None,
+                                      errorCalculation=False, km=12, block_start_month=5)[1][0]
+    assert np.allclose(np.nanmedian(cal), np.nanmedian(met), atol=1e-4)
+
+
+def test_met_year_blocks_are_labeled_by_the_year_they_end_in():
+    """A covariate pulse in May-Dec of year 5 belongs to calendar year 5 but to
+    the met year that ends in year 6 (May year 5 - Apr year 6)."""
+    cov = np.zeros_like(T_MONTHLY)
+    cov[(T_MONTHLY >= 5 + 4 / 12) & (T_MONTHLY < 6)] = 3.0
+    kw = dict(errorCalculation=False, km=12)
+    years_cal, cal, _, _ = getTimeDependentReturnValue(T_MONTHLY, cov, W_MONTHLY_COV, X_MONTHLY_COV, [10], None, **kw)
+    years_met, met, _, _ = getTimeDependentReturnValue(T_MONTHLY, cov, W_MONTHLY_COV, X_MONTHLY_COV, [10], None,
+                                                       block_start_month=5, **kw)
+    assert years_cal[int(np.argmax(cal[0]))] == 5
+    assert years_met[int(np.argmax(met[0]))] == 6
+    assert np.all(np.diff(years_met) == 1) and np.allclose(years_met, np.round(years_met))
+
+
+def test_block_start_month_does_not_change_yearly_models():
+    a = getTimeDependentReturnValue(T, COV, W_YEARLY, X_YEARLY, [20], None, errorCalculation=False, km=1)
+    b = getTimeDependentReturnValue(T, COV, W_YEARLY, X_YEARLY, [20], None, errorCalculation=False, km=1,
+                                    block_start_month=5)
+    assert np.allclose(a[0], b[0]) and np.allclose(a[1], b[1])
