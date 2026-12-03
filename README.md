@@ -1,4 +1,5 @@
 # nsgevf
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24798829.svg)](https://doi.org/10.5281/zenodo.24798829)
 
 Nonstationary GEV analysis of sea-level extremes, with a Fortran SCE-UA optimizer.  
 Adapted from Fortran and MATLAB code by Melisa Menéndez; see [Origins and credits](#origins-and-credits).
