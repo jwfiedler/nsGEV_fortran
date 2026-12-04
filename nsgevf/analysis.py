@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .stats import getTimeDependentReturnValue
+from .stats import getTimeDependentReturnValue, covariate_series
 from .core import _CHROM_PARAM_SEQUENCE as _PARAM_SEQUENCE
 
 # Matches the RETURN_PERIODS convention already used in methods_boston.ipynb /
@@ -19,8 +19,12 @@ from .core import _CHROM_PARAM_SEQUENCE as _PARAM_SEQUENCE
 RETURN_PERIODS_DEFAULT = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]
 
 
-def _compact_param_index_map(x):
-    """Return {param_name: index into the compact w vector} for active params."""
+def _compact_param_index_map(x, n_w=None):
+    """Return {param_name: index into the compact w vector} for active params.
+
+    Given the length of w, extra location covariates (coefficients after the
+    flagged parameters) are included as 'bX1', 'bX2', ...
+    """
     idx_map = {'b0': 1, 'a0': 2, 'xi': 3}
     idx = 4
     for flag_idx, names in _PARAM_SEQUENCE:
@@ -28,6 +32,8 @@ def _compact_param_index_map(x):
             for name in names:
                 idx_map[name] = idx
                 idx += 1
+    for j in range((n_w or idx) - idx):
+        idx_map[f'bX{j + 1}'] = idx + j
     return idx_map
 
 
@@ -105,10 +111,10 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
     km = int(mi.get('km', 12))
     year0 = float(mi['year0'])
     T = np.array(mi['t'], dtype=float)
-    CV = np.array(mi['covariate'], dtype=float)
+    CV = covariate_series(mi)
     rp = return_period[0] if isinstance(return_period, (list, tuple)) else return_period
 
-    idx_map = _compact_param_index_map(x)
+    idx_map = _compact_param_index_map(x, len(w))
     bLT = _param_value(w, idx_map, 'bLT')
     bN1 = _param_value(w, idx_map, 'bN1'); bN2 = _param_value(w, idx_map, 'bN2')
     bP1 = _param_value(w, idx_map, 'bP1'); bP2 = _param_value(w, idx_map, 'bP2')
@@ -134,6 +140,7 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
     RL_Nodal    = _rl_trajectory(_isolate_w(w, idx_map, ['bN1', 'bN2']))
     RL_Perigean = _rl_trajectory(_isolate_w(w, idx_map, ['bP1', 'bP2']))
     RL_CI       = _rl_trajectory(_isolate_w(w, idx_map, ['bCI', 'cCI']))
+    extra_names = [n for n in idx_map if n.startswith('bX')]
 
     df = pd.DataFrame({
         'years': years,
@@ -143,6 +150,8 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
         'RL_Perigean': RL_Perigean,
         'RL_CI': RL_CI,
     })
+    if extra_names:   # extra location covariates, together (their own trajectory; RL_CI is the main covariate's)
+        df['RL_CI_extra'] = _rl_trajectory(_isolate_w(w, idx_map, extra_names))
     df.attrs['covariate_name'] = mi.get('covariateName', 'MMA') if 'bCI' in idx_map else 'NONE'
 
     def _half_peak_to_peak_cm(series):
@@ -164,6 +173,8 @@ def get_amplitudes_and_tseries(station_id, model_output_dir, return_period=[20])
         'ScaleSeasonal': float(np.sqrt(a1**2 + a2**2) * 100) if (a1 or a2) else 0.0,
         'RL_full':     _half_peak_to_peak_cm(RL_full),
     }
+    if extra_names:
+        amplitude['RL_CI_extra'] = _half_peak_to_peak_cm(df['RL_CI_extra'])
     return df, amplitude
 
 
@@ -195,7 +206,7 @@ def get_yeartuple_RL(best_params, yeartuple, return_periods=None):
     km = int(mi.get('km', 12))
     year0 = float(mi['year0'])
     T = np.array(mi['t'], dtype=float)
-    CV = np.array(mi['covariate'], dtype=float)
+    CV = covariate_series(mi)
 
     years_edges, YR, _, _ = getTimeDependentReturnValue(
         T, CV, w, x, return_periods, mio, errorCalculation=False, km=km,

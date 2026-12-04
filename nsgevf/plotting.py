@@ -373,13 +373,17 @@ def plot_location(w, modelInfo, label, offset=0, component=True):
     b0, b1, b2, b3, b4, b5, b6 = w[0], w[3], w[4], w[5], w[6], w[7], w[8]  # location + seasonal
     bLT, bCI, aCI, bN1, bN2, bP1, bP2 = w[9], w[10], w[11], w[12], w[13], w[14], w[15]  # scale + trends
 
+    # extra location covariates (elements 18 onward), with their series in modelInfo['covariateExtra']
+    bX = np.asarray(w[18:], dtype=float)
+    has_extra = bool(np.any(bX != 0))
+
     # Check if w[10] (bCI) is zero (i.e., no covariate contribution)
-    if bCI == 0:
+    if bCI == 0 and not has_extra:
         ti = np.arange(0, modelInfo['t'][-1], 0.01)
         CI = 0  # Covariate is zero if bCI is zero
     else:
         ti = pd.Series(modelInfo['t']) 
-        CI = pd.Series(modelInfo['covariate'])  # Covariate values
+        CI = pd.Series(modelInfo['covariate']) if bCI != 0 else 0  # Covariate values
 
     # Make sure CI and ti are aligned (if CI is a series)
     if isinstance(CI, pd.Series) and len(CI) != len(ti):
@@ -392,7 +396,14 @@ def plot_location(w, modelInfo, label, offset=0, component=True):
            b5 * np.cos(8 * np.pi * ti) + b6 * np.sin(8 * np.pi * ti) +
            bN1 * np.cos((2 * np.pi / 18.61) * ti) + bN2 * np.sin((2 * np.pi / 18.61) * ti) +
            bP1 * np.cos((2 * np.pi / 4.425) * ti) + bP2 * np.sin((2 * np.pi / 4.425) * ti) +
-           (bCI * CI))  
+           (bCI * CI))
+    extra_mu = 0
+    if has_extra:
+        X = np.atleast_2d(np.asarray(modelInfo['covariateExtra'], dtype=float))
+        if X.shape != (len(bX), len(ti)):
+            raise ValueError(f"modelInfo['covariateExtra'] must hold {len(bX)} series of length {len(ti)}")
+        extra_mu = pd.Series(bX @ X, index=ti.index)
+        mut = mut + extra_mu
 
     # Calculate the amplitudes for each harmonic and the covariate
     amp_annual = np.sqrt(b1**2 + b2**2)      # First harmonic (annual cycle)
@@ -400,7 +411,7 @@ def plot_location(w, modelInfo, label, offset=0, component=True):
     amp_third = np.sqrt(b5**2 + b6**2)       # Third harmonic (quarterly or 8π cycle)
     amp_nodal = np.sqrt(bN1**2 + bN2**2)     # Nodal component
     amp_perigean = np.sqrt(bP1**2 + bP2**2)  # Perigean component
-    amp_covariate = 0.5 * (np.max(bCI * CI) - np.min(bCI * CI)) # using peak-to-peak amplitude for covariate
+    amp_covariate = 0.5 * (np.max(bCI * CI + extra_mu) - np.min(bCI * CI + extra_mu)) # peak-to-peak, all covariates
     amp_trend = 0.5*(b0 * np.exp(bLT * modelInfo['t'][-1]) - b0*np.exp(bLT * modelInfo['t'][0]))  # Trend amplitude
 
     delta_trend = b0 * np.exp(bLT * modelInfo['t'][-1]) - b0*np.exp(bLT * modelInfo['t'][0])

@@ -38,6 +38,7 @@ Block maxima follow a GEV distribution whose location and scale vary in time;
      + bN1·cos(2πt/18.61) + bN2·sin(2πt/18.61)             nodal cycle
      + bP1·cos(2πt/4.425) + bP2·sin(2πt/4.425)             perigean cycle
      + bCI·C(t)                                            covariate
+     + bX1·X1(t) + … + bXk·Xk(t)                           extra covariates (k ≤ 4)
 ```
 
 The three seasonal cycles have periods of 12, 6 and 3 months. The trend
@@ -54,7 +55,9 @@ multiplies the base level, so its rate in sea-level units is
 **Shape**: ξ, constant.
 
 Every term except the base level, base scale and shape is optional; model
-selection decides which a station keeps.
+selection decides which a station keeps. The extra covariates are the
+exception: they are fit when you supply them, and model selection does not
+consider them (see [Extra covariates](#extra-covariates)).
 
 ---
 
@@ -101,7 +104,9 @@ then the parameters of the active terms only, in flag order.
 
 `b0`, `a0` and `ξ` are always present and come first in `w`, after the
 log-likelihood. `nsgevf.stats.adjust_w_for_plotting(x, w)` expands `w` to a
-fixed 18-slot layout with zeros for inactive terms.
+fixed 18-slot layout with zeros for inactive terms. Coefficients of any
+[extra covariates](#extra-covariates) come last in `w` and occupy elements 18
+onward of the expanded layout.
 
 This is the storage order only; terms are tested in the order listed under
 Model selection.
@@ -246,6 +251,7 @@ The suite uses synthetic data only (no station files or network access) and cove
 | `test_yearly_maxima.py` | Yearly block maxima from an hourly record: default water year, custom blocks, partial blocks, gaps |
 | `test_return_levels.py` | Return levels: exact block quantiles for yearly models, analytic checks for monthly |
 | `test_trend_model.py` | Trend step when the trend is pinned from the monthly fit |
+| `test_multi_covariate.py` | Extra location covariates: recovery, Hessian, bounds, layout, return levels, storage; fits without them unchanged |
 
 ---
 
@@ -343,6 +349,42 @@ gives return-level curves for two snapshot years.
 
 ---
 
+## Extra covariates
+
+Up to four extra covariates can be added to the location, each with its own
+coefficient, series and timing: for example ONI at *t* as `C(t)` and
+sea-level anomaly at *t* − 1 as `X1(t)`. They are not flags in the chromosome;
+they are fit whenever they are passed, and model selection (`nsgevf.models`)
+and the pipeline consider only the single covariate `C(t)`.
+
+```python
+import numpy as np
+from nsgevf import run_sceua_with_hessian
+from nsgevf.stats import getTimeDependentReturnValue
+
+X = np.column_stack([msla_lag1])          # (n, k), k ≤ 4; an (n,) array also works
+bounds['bX'] = [-0.2, 0.2]                # one pair for all, or one pair per column
+ll, params, H = run_sceua_with_hessian(T, Y, oni, chromosome, bounds, CI_extra=X)
+
+# Return levels: C(t) first, then the extras
+CV = np.column_stack([oni, X])            # (n, 1 + k)
+w = [ll, *params]
+years, RL, upper, lower = getTimeDependentReturnValue(
+    T, CV, w, chromosome, [2, 10, 100], np.linalg.inv(H), km=12)
+```
+
+- **Bounds** come from `bounds['bX']`, else from `bounds['bCI']`.
+- **Parameters.** The extra coefficients follow every flagged parameter in
+  `params` and in the Hessian. Without `CI_extra`, fits are exactly as before.
+- **Storing a model.** Add `covariateExtra` to `modelInfo` (one list of n
+  values per extra covariate, in coefficient order), and optionally
+  `covariateExtraNames` and `covariateExtraLags`.
+  `nsgevf.stats.covariate_series(modelInfo)` builds the (n, 1 + k) array, and
+  `save_model_to_netcdf`, `analysis.get_amplitudes_and_tseries` (which adds an
+  `RL_CI_extra` component) and `plotting.plot_location` use it.
+
+---
+
 ## Limitations
 
 - **Independence.** Standard errors and likelihood-ratio tests treat block
@@ -355,6 +397,7 @@ gives return-level curves for two snapshot years.
 - **Yearly block timing.** Yearly blocks are placed at whole-year times when
   the fixed tidal cycles are evaluated, not at the block midpoint, an offset of
   up to a few months.
+- **Extra covariates.** The model pipeline currently doesn't test for lags or significance of any secondary covariates - this needs to be tested outside of the pipeline. You can do this by refitting with the extra covariates and comparing the log-likelihoods to see if the extra terms are warranted. Use orthogonal covariates (i.e. remove ENSO signal from MSLA) to make each coefficient have interpretable meaning. As it is likely easy to overfit with this, use caution, tread lightly, and good luck.
 
 ---
 

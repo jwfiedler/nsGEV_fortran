@@ -33,8 +33,22 @@ def adjust_w_for_plotting(x, w, return_mapping=False):
     scale-seasonal term) or a 9-element ``x`` -- the 8-element case is
     padded with a 0 for the new flag, so a1/a2 default to 0 (no seasonal
     scale), matching the historical behavior exactly.
+
+    Extra location covariates (``run_sceua(..., CI_extra=...)``) put their
+    coefficients after everything the chromosome controls; ``w`` is then
+    longer than ``x`` implies, and those trailing entries become
+    elements [18:] (bX1, bX2, ...). Without them the result has 18 elements,
+    as before.
     """
-    w_s_plot = np.zeros(18)
+    w = np.asarray(w)
+    _x = np.array(x)
+    if len(_x) < 9:
+        _x = np.append(_x, np.zeros(9 - len(_x)))
+    n_compact = 4 + sum(2 if i in (0, 1, 2, 6, 7, 8) else 1 for i in range(9) if _x[i] == 1)
+    n_extra = len(w) - n_compact
+    if n_extra < 0:
+        raise ValueError(f"w has {len(w)} entries; x implies at least {n_compact}")
+    w_s_plot = np.zeros(18 + n_extra)
     if return_mapping:
         original_indices = [None] * 18
 
@@ -63,8 +77,29 @@ def adjust_w_for_plotting(x, w, return_mapping=False):
         w_s_plot[14:16] = w[idx:idx + 2]; idx += 2
     if icromo[8] == 1:
         w_s_plot[16:18] = w[idx:idx + 2]; idx += 2
+    w_s_plot[18:] = w[idx:]
 
     return w_s_plot
+
+
+def covariate_series(modelInfo):
+    """
+    The covariate input for the return-level functions, from a modelInfo dict.
+
+    Without extra covariates this is ``modelInfo['covariate']`` unchanged. With
+    them (``modelInfo['covariateExtra']``: one list of n values per extra
+    covariate, in the order of their coefficients) it is an (n, 1 + k) array,
+    the main covariate first; missing values become NaN (treated as 0, as for
+    the main covariate).
+    """
+    extra = modelInfo.get('covariateExtra')
+    if extra is None or len(extra) == 0:
+        return modelInfo['covariate']
+    main = np.array([np.nan if v is None else v for v in np.ravel(modelInfo['covariate'])], dtype=float)
+    X = np.atleast_2d(np.array([[np.nan if v is None else v for v in col] for col in np.atleast_2d(extra)], dtype=float))
+    if X.shape[1] != len(main):
+        raise ValueError(f"covariateExtra has series of length {X.shape[1]}; covariate has {len(main)}")
+    return np.column_stack([main, X.T])
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +120,16 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
     b0, a0, xi, b1, b2, b3, b4, b5, b6 = w[:9]
     bLT, bCI, aCI, bN1, bN2, bP1, bP2 = w[9:16]
     a1, a2 = (w[16], w[17]) if len(w) > 16 else (0.0, 0.0)
+    bX = np.asarray(w[18:], dtype=float)
+
+    # serieCV: shape (n,) for the single covariate, or (n, 1 + k) when the model
+    # has k extra location covariates (column 0 = the covariate, 1.. = extras).
+    serieCVx = None
+    if getattr(serieCV, 'dtype', None) != 'O' and np.ndim(serieCV) == 2:
+        serieCVx = np.asarray(serieCV, dtype=float)[:, 1:]
+        serieCV = np.asarray(serieCV, dtype=float)[:, 0]
+    if len(bX) and (serieCVx is None or serieCVx.shape[1] != len(bX)):
+        raise ValueError(f"model has {len(bX)} extra covariates; serieCV must have shape (n, {1 + len(bX)})")
 
     if km == 1:
         # Yearly (block) maxima: one block per year, fit with mu evaluated at
@@ -95,10 +140,13 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
         # two labels). Blocks missing from T take the nearest block's covariate.
         dt = 1.0
         ti = np.array([float(t00)])
+        k_near = int(np.argmin(np.abs(np.asarray(T, dtype=float) - t00)))
         if serieCV.dtype == 'O':
             serieCV2 = np.zeros(1)
         else:
-            serieCV2 = np.array([serieCV[int(np.argmin(np.abs(np.asarray(T, dtype=float) - t00)))]], dtype=float)
+            serieCV2 = np.array([serieCV[k_near]], dtype=float)
+        if len(bX):
+            serieCVx2 = serieCVx[k_near:k_near + 1, :]
     else:
         dt = 0.001
         ti = np.arange(t00, t11 + dt, dt)
@@ -107,7 +155,13 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
             serieCV2 = np.zeros(len(ti))
         else:
             serieCV2 = np.interp(ti, T, serieCV)
+        if len(bX):
+            serieCVx2 = np.column_stack([np.interp(ti, T, serieCVx[:, j]) for j in range(len(bX))])
     serieCV2[np.isnan(serieCV2)] = 0
+    extra_mu = 0.0
+    if len(bX):
+        serieCVx2 = np.where(np.isnan(serieCVx2), 0.0, serieCVx2)
+        extra_mu = serieCVx2 @ bX
 
     mut = (b0 * np.exp(bLT * ti)
            + b1 * np.cos(2 * np.pi * ti) + b2 * np.sin(2 * np.pi * ti)
@@ -115,7 +169,8 @@ def Quantilentime(x0, w, x, t00, t11, return_period, T, serieCV, km=12):
            + b5 * np.cos(8 * np.pi * ti) + b6 * np.sin(8 * np.pi * ti)
            + bN1 * np.cos((2 * np.pi / 18.61) * ti) + bN2 * np.sin((2 * np.pi / 18.61) * ti)
            + bP1 * np.cos((2 * np.pi / 4.425) * ti) + bP2 * np.sin((2 * np.pi / 4.425) * ti)
-           + bCI * serieCV2)
+           + bCI * serieCV2
+           + extra_mu)
     psi = (a0 + a1 * np.cos(2 * np.pi * ti) + a2 * np.sin(2 * np.pi * ti)
            + aCI * serieCV2)
     xit = xi
@@ -395,7 +450,7 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
     )
     error_calculation = modelInfo.get('error_calculation', True) and has_valid_mio
     years, RL, RL_high, RL_low = getTimeDependentReturnValue(
-        modelInfo['t'], modelInfo['covariate'], w, x, ReturnPeriod, mio,
+        modelInfo['t'], covariate_series(modelInfo), w, x, ReturnPeriod, mio,
         errorCalculation=True, km=km, block_start_month=block_start_month
     )
 
@@ -434,6 +489,11 @@ def save_model_to_netcdf(x, w, mio, modelName, savepath, modelInfo):
         else np.full(len(w), np.nan).tolist()
     )
     ds.attrs['covariate'] = modelInfo['covariateName']
+    if modelInfo.get('covariateExtra'):
+        k = len(np.atleast_2d(modelInfo['covariateExtra']))
+        names = list(modelInfo.get('covariateExtraNames') or [f'X{j + 1}' for j in range(k)])
+        ds.attrs['covariateExtraNames'] = ','.join(map(str, names))
+        ds.attrs['covariateExtraLags'] = [int(v) for v in (modelInfo.get('covariateExtraLags') or [0] * k)]
 
     ds = ds.assign_coords(Year=cols, ReturnPeriod=ReturnPeriod)
     savepath = Path(savepath)
