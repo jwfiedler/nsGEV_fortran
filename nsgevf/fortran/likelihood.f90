@@ -9,6 +9,10 @@ real(8) function functn(nopt, x)
   ! The scale parameter (psi) can also include an annual seasonal cycle
   ! and/or a covariate term.
   !
+  ! Optional additional location covariates (gev_data%serieCVx, ncovx of
+  ! them) each add bX(j) * serieCVx(i,j) to the location; their coefficients
+  ! are the last ncovx entries of x().
+  !
   ! Parameters are selected by the chromosome flags in gev_data%icromo.
   ! Returns the NEGATIVE log-likelihood (SCE-UA minimizes).
 
@@ -29,6 +33,7 @@ real(8) function functn(nopt, x)
   real(8) :: bLT, bCI, cCI
   real(8) :: bN1, bN2, bP1, bP2
   real(8) :: a1, a2
+  real(8) :: bX(MAXCOV)
 
   ! Angular frequencies
   real(8), parameter :: pi    = 3.141592653589793d0
@@ -39,7 +44,7 @@ real(8) function functn(nopt, x)
   real(8), parameter :: ak4   = 2.0d0 * pi / 4.425d0  ! perigean
 
   real(8) :: T, loglik
-  integer  :: i, k, nviolate
+  integer  :: i, j, k, nviolate
 
   ! -----------------------------------------------------------------
   ! Unpack parameters from x() according to active chromosome flags
@@ -92,8 +97,13 @@ real(8) function functn(nopt, x)
   end if
 
   if (icromo(9) == 1) then
-    a1 = x(k);   a2 = x(k+1)
+    a1 = x(k);   a2 = x(k+1);  k = k + 2
   end if
+
+  bX = 0.0d0
+  do j = 1, ncovx
+    bX(j) = x(k);  k = k + 1
+  end do
 
   ! -----------------------------------------------------------------
   ! Evaluate location and scale at each observation
@@ -110,6 +120,9 @@ real(8) function functn(nopt, x)
             + bN1 * cos(ak18 * T) + bN2 * sin(ak18 * T)  &
             + bP1 * cos(ak4  * T) + bP2 * sin(ak4  * T)  &
             + bCI * serieCV(i)
+    do j = 1, ncovx
+      amut(i) = amut(i) + bX(j) * serieCVx(i, j)
+    end do
 
     apsit(i) = a0 + a1 * cos(ak * T) + a2 * sin(ak * T) + cCI * serieCV(i)
 

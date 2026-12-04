@@ -3,7 +3,8 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
                      bl, bu, nopt,                    &
                      maxn, kstop, pcento, ngs, iseed, &
                      best_ll, best_params,            &
-                     hessian, calc_hessian)
+                     hessian, calc_hessian,           &
+                     cix_in, nx, ncovx_in)
   ! Top-level entry point: load data, run SCE-UA, optionally compute Hessian.
   !
   ! Arguments
@@ -29,13 +30,19 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
   ! best_params(nopt) : best-fit parameter vector
   ! hessian(nopt,nopt): numerical Hessian of negative log-likelihood at best_params
   ! calc_hessian    : integer flag; 1 = compute hessian, 0 = skip (return zeros)
+  ! cix_in(n,nx)    : additional location covariates, one per column
+  ! nx              : number of columns of cix_in (>= 1; pass a zero column if unused)
+  ! ncovx_in        : number of columns actually used (0..min(nx, MAXCOV)); their
+  !                   coefficients are the last ncovx_in entries of the parameter vector
 
   use gev_data
   implicit none
 
   ! Inputs
   integer, intent(in)  :: n, nchrom, nopt, maxn, kstop, ngs, iseed, calc_hessian
+  integer, intent(in)  :: nx, ncovx_in
   real(8), intent(in)  :: t_in(n), y_in(n), ci_in(n)
+  real(8), intent(in)  :: cix_in(n, nx)
   integer, intent(in)  :: chromosome(nchrom)
   real(8), intent(in)  :: bl(nopt), bu(nopt)
   real(8), intent(in)  :: pcento
@@ -52,7 +59,7 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
   real(8)              :: bestx(MAXPARAMS)
   real(8)              :: bestf
   integer              :: icall
-  integer              :: npg, nps, nspl, mings, iniflg, iprint, i
+  integer              :: npg, nps, nspl, mings, iniflg, iprint, i, j, nexp
 
   ! -----------------------------------------------------------------
   ! Load data into module arrays
@@ -62,9 +69,28 @@ subroutine run_sceua(t_in, y_in, ci_in, n,          &
   Y(1:n)        = y_in(1:n)
   serieCV(1:n)  = ci_in(1:n)
 
-  do i = 1, min(nchrom, 9)
-    icromo(i) = chromosome(i)
+  ncovx = max(0, min(ncovx_in, nx, MAXCOV))
+  do j = 1, ncovx
+    serieCVx(1:n, j) = cix_in(1:n, j)
   end do
+
+  icromo = 0                     ! flags not passed are off (not left from a previous call)
+  do i = 1, min(nchrom, 9)
+    if (chromosome(i) == 1) icromo(i) = 1   ! same test the likelihood uses
+  end do
+
+  ! nopt must equal the parameters the flags and extra covariates imply, or
+  ! functn would read past x(nopt); refuse rather than fit a different model
+  nexp = 3 + 2 * (icromo(1) + icromo(2) + icromo(3) + icromo(7) + icromo(8) + icromo(9)) &
+           + icromo(4) + icromo(5) + icromo(6) + ncovx
+  if (nopt /= nexp .or. ncovx_in > min(nx, MAXCOV) .or. nopt > MAXPARAMS) then
+    write(*, '(a,i4,a,i4,a,i4)') ' run_sceua: nopt =', nopt, ' but the chromosome and ', ncovx_in, &
+                                  ' extra covariate(s) imply', nexp
+    best_ll = -huge(1.0d0)
+    best_params = 0.0d0
+    hessian = 0.0d0
+    return
+  end if
 
   ! -----------------------------------------------------------------
   ! SCE-UA control parameters (default mode: let SCE-UA set npg etc.)

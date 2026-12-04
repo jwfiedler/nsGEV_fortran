@@ -30,7 +30,7 @@ subroutine sceua(a, bl, bu, nopt, maxn, kstop, pcento, iseed,  &
   real(8), intent(out)   :: bestx(nopt)
 
   ! Local arrays
-  integer, parameter :: MAXPOP = 20000, MAXPAR = 21, MAXSUB = 500
+  integer, parameter :: MAXPOP = 20000, MAXPAR = 24, MAXSUB = 500
   real(8) :: x(MAXPOP, MAXPAR), xx(MAXPAR)
   real(8) :: worstx(MAXPAR), xf(MAXPOP)
   real(8) :: s(MAXSUB, MAXPAR), sf(MAXSUB)
@@ -229,12 +229,12 @@ subroutine cce(nopt, nps, s, sf, bl, bu, xnstd, icall, maxn, iseed, fstorage, ir
 
   integer, intent(in)    :: nopt, nps, maxn, irun
   integer, intent(inout) :: icall, iseed
-  real(8), intent(inout) :: s(500, 20), sf(500)
-  real(8), intent(in)    :: bl(20), bu(20), xnstd(20)
+  real(8), intent(inout) :: s(500, 24), sf(500)
+  real(8), intent(in)    :: bl(24), bu(24), xnstd(24)
   real(8), intent(inout) :: fstorage(100000, 1)
 
   real(8), parameter :: alpha = 1.0d0, beta = 0.5d0
-  real(8) :: sb(20), sw(20), ce(20), snew(20)
+  real(8) :: sb(24), sw(24), ce(24), snew(24)
   real(8) :: fw, fnew
   integer :: n, m, j, ibound
 
@@ -296,8 +296,8 @@ subroutine getpnt(nopt, idist, iseed, x, bl, bu, std, xi)
 
   integer, intent(in)    :: nopt, idist
   integer, intent(inout) :: iseed
-  real(8), intent(out)   :: x(20)
-  real(8), intent(in)    :: bl(20), bu(20), std(20), xi(20)
+  real(8), intent(out)   :: x(24)
+  real(8), intent(in)    :: bl(24), bu(24), std(24), xi(24)
 
   real(8) :: rand
   integer :: j, ibound
@@ -330,8 +330,8 @@ subroutine parstt(npt, nopt, x, xnstd, bound, gnrng, ipcnvg)
   implicit none
 
   integer, intent(in)  :: npt, nopt
-  real(8), intent(in)  :: x(20000, 20), bound(20)
-  real(8), intent(out) :: xnstd(20), gnrng
+  real(8), intent(in)  :: x(20000, 24), bound(24)
+  real(8), intent(out) :: xnstd(24), gnrng
   integer, intent(out) :: ipcnvg
 
   real(8), parameter :: delta = 1.0d-20, peps = 1.0d-3
@@ -366,8 +366,8 @@ subroutine comp(n, npt, ngs1, ngs2, npg, a, af, b, bf)
   implicit none
 
   integer, intent(in)    :: n, npt, ngs1, ngs2, npg
-  real(8), intent(inout) :: a(20000, 20), af(20000)
-  real(8), intent(out)   :: b(20000, 20), bf(20000)
+  real(8), intent(inout) :: a(20000, 24), af(20000)
+  real(8), intent(out)   :: b(20000, 24), bf(20000)
 
   integer :: igs, ipg, k1, k2, i, j
 
@@ -395,10 +395,10 @@ subroutine sort(n, m, rb, ra)
   implicit none
 
   integer, intent(in)    :: n, m
-  real(8), intent(inout) :: ra(20000), rb(20000, 20)
+  real(8), intent(inout) :: ra(20000), rb(20000, 24)
 
   integer :: iwk(20000)
-  real(8) :: wk(20000, 20)
+  real(8) :: wk(20000, 24)
   integer :: i, j
 
   call indexx(n, ra, iwk)
